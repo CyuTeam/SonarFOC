@@ -1,0 +1,14 @@
+# 回退快照范围: 四个STM32F1 FOC工程源码+工程文件
+# 船固件已有各自独立.git(嵌套仓库, 不纳管):
+CangyuShip_Freertos_20260707/
+CangyuShip_Freertos_20260707_backup_20260825_GPS_I2C/
+STM32F1_开环电调/CangyuShip_Freertos_20260707/
+
+# Keil构建产物(可重编译再生)与用户界面布局
+**/Objects/
+**/Listings/
+*.uvguix.*
+*.bak
+*.dep
+JLinkLog.txt
+JLinkSettings.ini

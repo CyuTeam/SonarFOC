@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//d/����ѧϰ/swf/foc���ع���/STM32F1FOC_20260527/**)",
+      "Read(//d/����ѧϰ/swf/foc���ع���/**)"
+    ]
+  }
+}

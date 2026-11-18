@@ -1,0 +1,108 @@
+已知陀螺仪数据读取get,加速度数据读取get,磁力计数据读取get，Mahony算法get，陀螺仪加速度数据融合get，磁力计陀螺仪加速度数据融合get,Mahony算法输出转化成接入Mag_Task的输入get
+要做的：留下磁力计校准接口以便5天后校准：
+如下：开调试，运行，暂停设g_mag_cal_cmd为1，运行，得到
+MAGCAL: 30s window - keep LEVEL, turn a FULL slow circle
+MAGCAL: bx=346 by=-277 r=285 resid=5.2% cover=90%
+MAGCAL: APPLIED (RAM only, lost on reset)
+当然数值跟上面不一样，然后把打印出的 bx/by 填进 main.c:255：LIS2MDL_SetHardIron(bx, by, 0)，打开 #if 重烧——以后每次上电自动生效， bz 保持 0 不用管（水平圆对标不到它，倾角补偿只用 hz 的相对变化，影响小）。
+
+
+
+jy901_data.yaw           │ 航向角（float，0~360，这就是你要的角度）
+jy901_data.roll / .pitch │ 姿态（顺手验一下 Mahony 没跑飞）
+s_mag_delta              │ δ（磁参考有效时在±180内小幅变，丢磁时冻结）
+s_cal                    │ 展开看 bx/by/bz、hard_valid —— 标定是否生效看这
+g_mag_cal_cmd            │ 触发开关（下面用）
+g_mag_bias               │ COG 偏差估计（hard_valid=1 前应恒为 0）
+
+
+
+
+
+
+
+
+
+
+Clark变换
+
+
+Park变换
+
+
+速度环输出量作为电流环输入量
+电流输入量：参考电流IdIq(ref)，实测电流IdIq,
+电流输出量：对应电压VdVq,反park和SVPWM变换为三相输出电压控制MOS管(三相逆变电路)
+速度输入量：编码器的速度，需要的速度
+速度输出量：所需电流
+
+现在讲SVPWM：
+
+（SVPWM手稿）
+七段式SVPWM调制法：
+
+（MOS管各状态开关顺序000->100->110->111->110->100->000）
+
+【自制FOC驱动器】深入浅出讲解FOC算法与SVPWM技术 - <em>稚晖</em>的文章 - 知乎
+https://zhuanlan.zhihu.com/p/147659820
+
+
+实现：
+编码器->速度+参考速度->速度环->所需电流+实测电流（park,clark变换）->电流环->所需电压（反park,SVPWM）->三相PWM->MOS管
+
+
+电流采样
+（1）ADC采样（类似开关和电容，7.5采样周期给电容充满电又不至于拖累的折中间隔），采2路（2相电流IaIb）
+中间那个零矢量中心，离所有 MOSFET 开关边沿最远，电流最稳定、开关噪声最小、死区影响最小。
+如上，在SVPWM中，ADC采样最好是在7段式的零矢量中心
+加一个电流环控制Id为零或为负（减少磁阻），提高力矩
+
+
+2.SVPWM
+扇区判断:
+
+剩下只需要判断正负
+if
+(X > 0 && Y > 0) sector = 1;   /* Ua>Ub>Uc */
+else if (Y < 0 && Z < 0) sector = 2;   /* Ub>Ua>Uc */
+else if (X > 0 && Z > 0) sector = 3;   /* Ub>Uc>Ua */
+else if (X < 0 && Y < 0) sector = 4;   /* Uc>Ub>Ua */
+else if (Y > 0 && Z > 0) sector = 5;   /* Uc>Ua>Ub */
+else                 sector = 6;   /* 仅剩Ua>Uc>Ub */
+
+
+得出三相CCR，CNT = 0 时，三相都高 → 111
+CNT 超过 CCR_c → c 相变低 → 110
+CNT 超过 CCR_a → a 相变低 → 010
+CNT 超过 CCR_b → b 相变低 → 000
+然后 CNT 到峰值再往下数，过程反过来：
+000 → 010 → 110 → 111
+
+3.电流环
+
+先测L和R，确定带宽wc（一般是采样频率/10取一半，这里取800，也就是15K--1500--800）
+3.速度环
+先给p，ki一般不能超过kp/Tf,震荡就小10倍
+然后从零开始pid实测提升转速过慢，低速会一卡一卡的（克服静摩擦，速度突刺尖峰之后error小力矩又变小）
+解决方法：加上前馈电流克服静摩擦
+无前馈电流或过小会有一个窜动，停，窜动，停的过程，是因为kp电流太小不足以破静摩擦，全靠ki攒电流，一次性破了静摩擦之后大于滚动摩擦又开始降，降到滚动摩擦以下才停，然后积分器又开始攒
+
+换电机测量方法：
+换MODE2，测L和R投入电流环Kpki
+换MODE1，开环电流测是否锁死或是转速越来越高，看相序M1_DIR = 1用不用换号
+FOC_Init母线电压
+
+
+无感FOC
+
+
+
+
+
+
+开环电调控制
+PWM输入
+PWM输入
+输入捕获转换电压值
+输入捕获转换电压值
+

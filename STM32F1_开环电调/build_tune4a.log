@@ -1,0 +1,7 @@
+*** Using Compiler 'V5.06 update 5 (build 528)', folder: 'D:\keil5\ARM\ARMCC\Bin'
+Build target 'Target 1'
+compiling OpenLoop_ESC.c...
+linking...
+Program Size: Code=14784 RO-data=436 RW-data=212 ZI-data=1740  
+".\Objects\Project.axf" - 0 Error(s), 0 Warning(s).
+Build Time Elapsed:  00:00:01

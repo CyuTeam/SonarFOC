@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-Content \"d:\\\\工作学习\\\\swf\\\\foc主控工程\\\\STM32F1FOC_20260601\\\\Run_FOC\\\\DFOC.c\" -Encoding UTF8 | Select-Object -Index \\(209, 210, 211, 212, 213, 214\\) | ForEach-Object { [System.BitConverter]::ToString\\([System.Text.Encoding]::UTF8.GetBytes\\($_\\)\\) })"
+    ]
+  }
+}
