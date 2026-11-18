@@ -7,6 +7,7 @@
 
 #include "stm32f10x.h"                  // Device header
 #include "DFOC.h"
+#include "zerostore.h"
 #include "TIM.h"
 #include "Protocol.h"
 #include "Serial.h"
@@ -29,13 +30,14 @@ float M1_SPD_FF = 0.13f;          /* 0.13=实测运行摩擦带上沿, 盖Stribe
 float M1_POS_KP = 0.05f;       /* 位置环P增益rpm/count(模式1: 100count误差->5rpm) */
 float M1_POS_RPMLIM = 30.0f;   /* 位置环输出限幅rpm */
 
-/* 固定零位常数(度), 2026-11-18起降级为Flash空时的兜底(优先级: 末页Flash记录>本常数>v3校准):
-   开机串口"# zero:"行直读来源——"flash X.Xdeg (no cal)"=Flash直读(没跑校准, 上电不震);
-   "flash EMPTY, ZERO_CONST=..."=末页无有效记录用本常数; 首次烧新固件ZC_CONST=0时上电
-   校准并自动入库。定值流程(2026-11-17原版): 置0烧录→上电抄"# zero v3"行的zero=X.X→填回。
+/* 应急零位常数(度), 2026-11-18二修后只在一个场合生效: 开机/zc校准的ests三点
+   极差>10°(校准不可信)时回退用本值(2026-11-17定案的已知好值), 不入库——下次
+   开机自动重试校准直到入库成功。正常开机优先级=末页Flash记录(直读不震)→
+   首次烧录末页空→立即自动校准+入库(首烧只震这一次)。
+   定值流程(2026-11-17原版): 置0烧录→上电抄"# zero v3"行的zero=X.X→填回。
    要更准可填X.X+13(同侧逼近死区残留, MODE5 e0验: 直接填≈77, +13≈90)。
    !!重装若动过磁铁/编码器: 串口发zc重校一次自动刷新入库(不用重新烧录)!!
-   !!改本值不生效属正常——Flash记录优先; 要让本值生效须清掉末页(全片擦除)!! */
+   !!改本值会被Flash记录掩盖属正常; 要手动值生效须zc重校入库或清掉末页!! */
 float M1_ZERO_CONST = 139.4f;
 
 /* ================= 测试模式选择 =================
@@ -326,8 +328,10 @@ int main(void)
 			TIM2_Flag = 0;
 
 			/* 0. 'zc'零位重校服务(2026-11-18): 串口置位则安全停机+三点校准
-			   +达标自动写末页Flash(阻塞~5s), 之后控制自然续跑 */
+			   +达标自动写末页Flash(阻塞~5s), 之后控制自然续跑;
+			   Flash测试钩子ZS_Dbg_Req(调试器置1写测试记录/2擦页)一并服务 */
 			M1_Zero_ReCal_Service();
+			ZeroStore_Debug_Service();
 
 			/* 1. 立即输出上周期结果(Vd/Uq均来自电流环);
 			   0速撤输出中: 三相CCR恒0=零矢量(与DRV互锁同款), 绕过SVPWM不产生开关沿 */
@@ -589,8 +593,10 @@ int main(void)
 		{
 			TIM2_Flag = 0;
 
-			/* 0. 'zc'零位重校服务(2026-11-18): 置位则安全停机+校准入库(阻塞~5s) */
+			/* 0. 'zc'零位重校服务(2026-11-18): 置位则安全停机+校准入库(阻塞~5s);
+			   Flash测试钩子ZS_Dbg_Req(1=写测试记录/2=擦页)一并服务 */
 			M1_Zero_ReCal_Service();
+			ZeroStore_Debug_Service();
 
 			/* 1. 立即输出上周期结果(Vd/Uq均来自电流环) */
 			SetPhaseVoltage(vd_out, uq_out, angle_out);

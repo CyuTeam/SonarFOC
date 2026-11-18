@@ -575,7 +575,7 @@ void Check_Sensor(void)
    运行路径服务函数先清目标+清积分器+归零CCR。 */
 static void ZeroCal_RunAndStore(void)
 {
-	static char sline[64];
+	static char sline[96];   /* fallback行长(~76字符)超64, 放宽 */
 	int len;
 
 	Check_Sensor();   /* 内部打印"# zero v3"行(含spread), 电机被拖三点~4s */
@@ -592,8 +592,20 @@ static void ZeroCal_RunAndStore(void)
 	}
 	else
 	{
-		len = sprintf(sline, "# zero: spread=%.1f>10deg NOT stored, power-cycle & recal\n",
-		              (double)M1_Zero_Spread);
+		/* 离散大=校准不可信: 不入库(下次开机自动重试); 若常数>0则应急回退常数
+		   (2026-11-17定案的已知好值, 比离散值安全), 0=保留本次校准值用 */
+		extern float M1_ZERO_CONST;
+		if (M1_ZERO_CONST > 0.0f)
+		{
+			M1_zero_elc_Angle = M1_ZERO_CONST * PI / 180.0f;
+			len = sprintf(sline, "# zero: spread=%.1f>10deg NOT stored, fallback ZERO_CONST=%.1f (zc retry)\n",
+			              (double)M1_Zero_Spread, (double)M1_ZERO_CONST);
+		}
+		else
+		{
+			len = sprintf(sline, "# zero: spread=%.1f>10deg NOT stored, using cal value (power-cycle & recal)\n",
+			              (double)M1_Zero_Spread);
+		}
 	}
 	Serial_SendBuf((uint8_t *)sline, len);
 }
@@ -630,20 +642,20 @@ void FOC_Init(float power)
 	AD_Init();
 	CurrSense_Init(&Current_Sensor1);
 	AS5600_Init();
-	/* 零位来源优先级(2026-11-18): ①末页Flash记录(zerostore, 校准一次永久直读:
-	   上电不震+零位质量一次定案) ②main.c M1_ZERO_CONST死值(Flash空时兜底/对照)
-	   ③v3三点校准+达标自动入库。M1_Skip_Cal(MODE4开环)保持零位=0不用(原行为)。
+	/* 零位来源优先级(2026-11-18二修): ①末页Flash记录(zerostore, 直读不震)
+	   ②Flash空=首次烧录→立即v3三点校准+达标自动入库(不等zc——首烧只震这一次,
+	   之后开机永远走①)。M1_ZERO_CONST不再参与开机优先级, 只当校准离散>10°
+	   时的应急回退(ZeroCal_RunAndStore内)。M1_Skip_Cal(MODE4开环)=零位恒0不用。
 	   !!重装(动过磁铁/编码器)后Flash值作废: 串口'zc'重校一次即刷新入库!!
-	   !!改动main.c的ZERO_CONST不再生效属正常——Flash记录优先, 要用手动值先'zc'
-	   重校入库或全片擦除清掉末页!! */
+	   !!改main.c的ZERO_CONST会被Flash记录掩盖属正常; 要让手动值生效须'zc'
+	   重校入库或调试器ZeroStore_ErasePage清掉末页!! */
 	{
-		extern float M1_ZERO_CONST;
 		struct ZeroRec zr;
 		static char zline[72];
 		int len;
 		if (M1_Skip_Cal)
 		{
-			/* 开环: 零位不用, 恒0(原行为) */
+			/* 开环/纯Flash测试: 零位不用, 恒0(原行为; 不校准也不写Flash) */
 		}
 		else if (ZeroStore_Read(&zr))
 		{
@@ -654,14 +666,7 @@ void FOC_Init(float power)
 			              (double)((float)zr.spread_d10 * 0.1f), (unsigned)zr.boots);
 			Serial_SendBuf((uint8_t *)zline, len);
 		}
-		else if (M1_ZERO_CONST > 0.0f)
-		{
-			M1_zero_elc_Angle = M1_ZERO_CONST * PI / 180.0f;
-			len = sprintf(zline, "# zero: flash EMPTY, ZERO_CONST=%.1fdeg; send zc to cal+store\n",
-			              (double)M1_ZERO_CONST);
-			Serial_SendBuf((uint8_t *)zline, len);
-		}
 		else
-			ZeroCal_RunAndStore();   /* 首次上电(无Flash无常数): 校准并自动入库 */
+			ZeroCal_RunAndStore();   /* 首次烧录(末页空): 立即校准+自动入库 */
 	}
 }

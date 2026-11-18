@@ -36,5 +36,20 @@ struct ZeroRec {
 
 uint8_t ZeroStore_Read(struct ZeroRec *out);            /* 1=记录存在且magic/版本/CRC/量程全通过 */
 uint8_t ZeroStore_Write(float zero_deg, float spread_deg); /* 1=擦+写+读回验证全通过 */
+uint8_t ZeroStore_ErasePage(void);                      /* 整页擦除回0xFF(调试用); 1=擦除完成 */
+
+/* ============ 测试板Flash验证钩子(2026-11-18, 调试器手动触发) ============
+   动因: 单板无电机工况下单独验证"擦除→写入→断电→读出"链路, 不依赖校准。
+   用法(Keil调试器, Debug页取消"Load Application at Startup"=上电不重烧不擦):
+   Watch窗口把 ZS_Dbg_Req 改 1 或 2(目标运行中改需开Periodic Window Update,
+   或halt→改→run), 主循环服务消费后自动清0; Memory窗口看0x0800FC00:
+     1 = 写一条肉眼可辨的测试记录(123.4°/5.6°), 期望字节(boots=1时):
+         01 0F 3C 5A 01 00 D2 04 38 00 01 00 DF DE FF FF
+         (D2 04=0x04D2=1234→123.4°; 38 00=56→5.6°; DF DE=CRC16, boots每次写+1)
+     2 = 整页擦除, 回全FF
+   断电验证: 退出调试→ST-Link也断(它会给板供电!)→重上电→再进调试(不Load)
+   →Memory仍是上面字节=断电不丢实锤。测完发2擦掉测试值即可。 */
+extern volatile uint8_t ZS_Dbg_Req;                     /* 调试器写: 1=写测试记录 2=擦页; 固件消费后清0 */
+void ZeroStore_Debug_Service(void);                     /* 主循环每周期调用, 无请求零开销 */
 
 #endif

@@ -13,6 +13,9 @@
 
 #include "zerostore.h"
 #include "stm32f10x_flash.h"
+#include "pwm.h"
+#include "Serial.h"
+#include <stdio.h>
 
 /* CRC16-CCITT(查表免了, 12字节×8位移位开销可忽略): 多项式0x1021, 初值0xFFFF */
 static uint16_t ZS_Crc16(const uint8_t *p, uint16_t n)
@@ -105,4 +108,43 @@ uint8_t ZeroStore_Write(float zero_deg, float spread_deg)
 		if (rb != w[i]) return 0;
 	}
 	return 1;
+}
+
+/* ============ 测试板Flash验证钩子(2026-11-18), 用法见zerostore.h ============ */
+
+/* 整页擦除回0xFF(调试用) */
+uint8_t ZeroStore_ErasePage(void)
+{
+	FLASH_Unlock();
+	FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_PGERR | FLASH_FLAG_WRPRTERR);
+	if (FLASH_ErasePage(ZS_PAGE_ADDR) != FLASH_COMPLETE) { FLASH_Lock(); return 0; }
+	FLASH_Lock();
+	return 1;
+}
+
+volatile uint8_t ZS_Dbg_Req = 0;   /* 调试器写: 1=写测试记录 2=擦页; 本服务消费后清0 */
+
+/* 主循环周期调用: ZS_Dbg_Req置1/2时做一次手动Flash擦/写(串口同步回显结果)。
+   擦写前三相CCR归零(同ZeroStore_Write调用前提: 擦页取指停摆20~40ms, 冻零矢量) */
+void ZeroStore_Debug_Service(void)
+{
+	static char dline[48];
+	int len;
+	if (!ZS_Dbg_Req) return;
+
+	M1_PWM_A(0); M1_PWM_B(0); M1_PWM_C(0);
+
+	if (ZS_Dbg_Req == 1)
+	{
+		uint8_t ok = ZeroStore_Write(123.4f, 5.6f);   /* 固定测试值: Memory窗口肉眼可辨 */
+		len = sprintf(dline, "# zs-dbg: %s (123.4deg/5.6deg)\n",
+		              ok ? "wrote test rec" : "WRITE FAIL");
+	}
+	else /* 2 = 擦页 */
+	{
+		uint8_t ok = ZeroStore_ErasePage();
+		len = sprintf(dline, "# zs-dbg: %s\n", ok ? "page erased -> 0xFF" : "ERASE FAIL");
+	}
+	ZS_Dbg_Req = 0;
+	Serial_SendBuf((uint8_t *)dline, len);
 }

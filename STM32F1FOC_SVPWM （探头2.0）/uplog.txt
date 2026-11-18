@@ -499,3 +499,17 @@ claude 2026.11.18 一 (零位Flash化: 校准一次入库, 开机直读不震; �
    则每次烧录都会把末页零位一起擦掉——那不是Flash存不住, 是烧录器亲手擦的!!
 8、测试留档: 首次上电flash EMPTY用常数→发zc→"stored->flash"→断电重上电→
    "flash N.Ndeg (no cal)"且上电不震=断电不丢失实证; boots列累计入库次数
+
+claude 2026.11.18 二 (首烧自动校准入库 + 调试器Flash验证钩子, 编译过zbuild_log.txt 0E0W):
+1、开机优先级再修(用户定案): 末页Flash记录→直读; 末页空=首次烧录→立即v3校准
+   +达标自动入库(不等zc, 首烧只震这一次); M1_ZERO_CONST退出开机优先级, 只当
+   校准极差>10°时应急回退(不入库, 下次开机自动重试校准)
+2、zerostore加调试钩子(测试板验证Flash机制, 不依赖电机/校准): ZS_Dbg_Req由
+   调试器Watch窗口置值, 主循环ZeroStore_Debug_Service消费(mode3/0挂了调用):
+   1=写测试记录(123.4°/5.6°) 2=整页擦除回0xFF; 串口同步回显结果;
+   期望字节(boots=1): 01 0F 3C 5A 01 00 D2 04 38 00 01 00 DF DE FF FF
+3、调试器验证流程(Keil): Debug页取消"Load Application at Startup"(调试上电
+   不重烧不擦)→Memory窗口0x0800FC00→Watch置ZS_Dbg_Req→看字节变化→
+   退出调试+ST-Link断电(ST-Link会给板供电!)→重上电再进调试(不Load)字节
+   不变=断电不丢实锤
+4、ZeroCal_RunAndStore的fallback行~76字符, sline缓冲64→96防截断
