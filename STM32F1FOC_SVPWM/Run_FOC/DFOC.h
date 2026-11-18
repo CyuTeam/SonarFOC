@@ -70,6 +70,10 @@ extern struct Current_Sensor Current_Sensor1;   /* M1电流传感器实例 */
 
 extern uint8_t M1_DRV_Fault;                     /* 1=DRV故障互锁中(PC14 nFAULT, 遥测) */
 extern uint8_t M1_Skip_Cal;                      /* 1=跳过开机零位校准(MODE4开环用, main.c置位) */
+extern float M1_zero_elc_Angle;                  /* M1零电角度(rad; FOC_Init按 末页Flash>M1_ZERO_CONST>校准 优先级定值) */
+extern float M1_Zero_Spread;                     /* 最近一次校准ests三点圆极差(度; <10=可信=入库门槛) */
+extern uint8_t M1_Zero_FromFlash;                /* 本次开机零位来源: 1=末页Flash直读(没跑校准) 0=校准/常数 */
+extern volatile uint8_t M1_ReCal_Req;            /* 串口'zc'置1请求重校+入库, 主循环M1_Zero_ReCal_Service消费 */
 void Motor_en(void);
 void DRV_Fault_Init(void);                       /* DRV nFAULT脚初始化(PC14上拉输入) */
 float constrain(float amt, float low, float high);
@@ -83,6 +87,7 @@ float M1_IqLoop(float iq_ref);                  /* Iq闭环一步, 返回Uq(输�
 float M1_SpdLoop(float spd_ref_rpm);            /* 速度闭环一步, 返回Iq命令(输入目标rpm, 分频~470Hz) */
 void SpeedLoop_Init(void);                      /* 按main.c参数设定速度环PI(输出限幅=Iq限幅) */
 void Check_Sensor(void);
+void M1_Zero_ReCal_Service(void);                /* 'zc'重校+入库服务(主循环每周期调用, 无请求零开销) */
 void FOC_Init(float power);
 float M1_electricAngle(void);
 

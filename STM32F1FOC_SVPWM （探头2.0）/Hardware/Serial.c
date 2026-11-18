@@ -22,6 +22,7 @@ void Serial_SendFloatNumber(float FloatNumber,uint8_t Int_Length, uint8_t Float_
 void Serial_SendNumber(uint32_t Number, uint8_t Length);   /* 定义在本文件后部, ISR里要用 */
 
 extern uint8_t M1_Fric_En;   /* 摩擦包总开关, 定义在DFOC.c; 文本命令'F1/F0'切换(回退对照测试, 2026-11-14) */
+extern volatile uint8_t M1_ReCal_Req;   /* 零位重校请求, 定义在DFOC.c; 文本命令'zc'置位(重装后重校入库, 2026-11-18) */
 
 /* 串口初始化: USART1, 波特率可配, PA9(TX)/PA10(RX), DMA接收 */
 void Serial_Init(uint32_t bound)
@@ -387,7 +388,7 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 		{
 			char cmd = str[start];
 			char tail = str[Usart1_Rec_Cnt-1];
-			if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f') && (tail == '\n' || tail == '\r'))
+			if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f' || cmd == 'Z' || cmd == 'z') && (tail == '\n' || tail == '\r'))
 			{
 				float cmd_val;
 				i = start + 1;
@@ -410,6 +411,16 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 					M1_Fric_En = (cmd_val >= 0.5f) ? 1 : 0;
 					Serial_SendString(M1_Fric_En ? (char *)"# fric=1 learn+kick ON\n"
 					                             : (char *)"# fric=0 ROLLBACK const-FF no-kick\n");
+				}
+				else if (cmd == 'Z' || cmd == 'z')
+				{
+					/* 零位重校+入库(2026-11-18): 只置标志——校准是~5s阻塞任务(拖转子
+					   三点对齐+页擦除), 必须在主循环上下文做(ISR里擦Flash=取指停摆
+					   撞中断风暴); 主循环M1_Zero_ReCal_Service消费: 安全停机→校准
+					   →三点互差<10°自动写末页Flash。用途: 重装/换电机后重标一次,
+					   之后开机直读Flash不再校准 */
+					M1_ReCal_Req = 1;
+					Serial_SendString((char *)"# zc: recal+store queued (~5s, motor steps)\n");
 				}
 				else
 				{

@@ -477,3 +477,25 @@ claude 2026.11.17 四 (上电打印乱码=TX单缓冲竞争+栈buffer跨返回�
    zline改static; ③main.c boot_line改static
 3、抄零位流程不变: 上电应见完整"# zero v3: ests=... zero=N.N deg"(ests互差<10°=可信)→
    填M1_ZERO_CONST→再烧定案
+
+claude 2026.11.18 一 (零位Flash化: 校准一次入库, 开机直读不震; 编译过zbuild_log.txt 0E0W):
+1、动因: M1_ZERO_CONST人工流水线(置0烧→抄数→填值→再烧)自动化; 零偏是机械装配常数,
+   断电不丢(Flash)跨开机不变(机械没动), 业界标准做法(VESC/商用ESC均校准一次存非易失)
+2、新模块 Run_FOC/zerostore.c/h: 末页0x0800FC00存16字节记录(magic+版本+零偏0.1°
+   +三点极差0.1°+入库次数+CRC16-CCITT); 读=magic/版本/量程/CRC四重校验;
+   写=解锁→页擦→半字编程→读回逐字验证; 擦写前提=PWM三相CCR归零(F1擦页20~40ms
+   取指停摆, 冻零矢量才安全); 断电中途最坏=记录残缺→CRC不过→自动回退重校, 不带伤运行
+3、FOC_Init零位优先级改为: ①末页Flash记录(直读, 上电不震)→②M1_ZERO_CONST(Flash空的
+   兜底/对照, 语义降级见main.c注)→③v3校准+达标自动入库; 开机打印"# zero:"行标注来源
+4、Check_Sensor增强: ests三点圆极差M1_Zero_Spread(排序最大空档补角; 平面max-min跨
+   ±180°回绕会虚报340°), 打印行加spread列; <10°才允许入库(防垃圾固化), 离散大只打印不写
+5、串口'zc'命令: Serial.c ISR只置M1_ReCal_Req标志, 主循环M1_Zero_ReCal_Service消费
+   (安全停机: 目标/积分器清+零矢量→校准→达标入库); 重装动磁铁/编码器后发一次即重标,
+   不再需要重新烧录; TEST_MODE 3/0两环挂了服务调用
+6、工程: Project.uvprojx IROM 0x10000→0xFC00(链接器制度上保证代码永不进末页,
+   map已验Max:0x0000fc00, 当前19.7K余量44.8K); Run_FOC组加zerostore.c/h;
+   探头2.0工程全量同步(DFOC.c/h+Serial.c+main.c+uvprojx), 两工程编译0E0W
+7、!!烧录设置铁律: Flash Download须"Erase Sectors"(默认), 若手动改过"Erase Full Chip"
+   则每次烧录都会把末页零位一起擦掉——那不是Flash存不住, 是烧录器亲手擦的!!
+8、测试留档: 首次上电flash EMPTY用常数→发zc→"stored->flash"→断电重上电→
+   "flash N.Ndeg (no cal)"且上电不震=断电不丢失实证; boots列累计入库次数
