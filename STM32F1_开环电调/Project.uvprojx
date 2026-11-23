@@ -336,7 +336,7 @@
               <MiscControls></MiscControls>
               <Define>USE_STDPERIPH_DRIVER</Define>
               <Undefine></Undefine>
-              <IncludePath>.\Start;.\User;.\Library;.\Hardware;.\Run_FOC;.\Sensor;.\System</IncludePath>
+              <IncludePath>.\Start;.\User;.\Library;.\Hardware;.\Run_FOC;.\System</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -741,34 +741,9 @@
               <FilePath>.\Hardware\pwm.c</FilePath>
             </File>
             <File>
-              <FileName>pwm_in.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\Hardware\pwm_in.c</FilePath>
-            </File>
-            <File>
-              <FileName>pwm_in.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>.\Hardware\pwm_in.h</FilePath>
-            </File>
-            <File>
               <FileName>Serial.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\Hardware\Serial.c</FilePath>
-            </File>
-          </Files>
-        </Group>
-        <Group>
-          <GroupName>Sensor</GroupName>
-          <Files>
-            <File>
-              <FileName>AS5600.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\Sensor\AS5600.c</FilePath>
-            </File>
-            <File>
-              <FileName>Inlinecurrent.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\Sensor\Inlinecurrent.c</FilePath>
             </File>
           </Files>
         </Group>
