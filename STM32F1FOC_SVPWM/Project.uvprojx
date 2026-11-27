@@ -249,7 +249,7 @@
               <IROM>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0xFC00</Size>
+                <Size>0x10000</Size>
               </IROM>
               <XRAM>
                 <Type>0</Type>
@@ -274,7 +274,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0xFC00</Size>
+                <Size>0xfc00</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -721,14 +721,14 @@
           <GroupName>Run_FOC</GroupName>
           <Files>
             <File>
-              <FileName>zerostore.c</FileName>
+              <FileName>mechzero.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\Run_FOC\zerostore.c</FilePath>
+              <FilePath>.\Run_FOC\mechzero.c</FilePath>
             </File>
             <File>
-              <FileName>zerostore.h</FileName>
+              <FileName>mechzero.h</FileName>
               <FileType>5</FileType>
-              <FilePath>.\Run_FOC\zerostore.h</FilePath>
+              <FilePath>.\Run_FOC\mechzero.h</FilePath>
             </File>
           </Files>
         </Group>

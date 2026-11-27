@@ -59,6 +59,7 @@ extern float M1_Spd_IqCmd;                      /* 速度环输出Iq命令(A, �
 extern float M1_FF_Learned;                     /* 摩擦自学习表当前档学习值A(0=空表回退常数FF) */
 extern float M1_Kick_Amp;                       /* 起动助攻kick当前叠加量A(速度环内更新) */
 extern uint8_t M1_Fric_En;                      /* 摩擦包总开关(串口F命令): 1=学习+查表+kick(默认), 0=回退原版对照 */
+extern volatile uint8_t M1_Fric_ID_Req;         /* fi请求: USART1 ISR置1(开环摩擦自辨识), 主循环M1_Fric_ID_Service消费 */
 extern float M1_RS;                             /* M1相电阻Ω(定义在main.c参数区) */
 extern float M1_LS;                             /* M1相电感H(同上) */
 extern float M1_CUR_BW;                         /* 电流环带宽rad/s(同上) */
@@ -70,10 +71,6 @@ extern struct Current_Sensor Current_Sensor1;   /* M1电流传感器实例 */
 
 extern uint8_t M1_DRV_Fault;                     /* 1=DRV故障互锁中(PC14 nFAULT, 遥测) */
 extern uint8_t M1_Skip_Cal;                      /* 1=跳过开机零位校准(MODE4开环用, main.c置位) */
-extern float M1_zero_elc_Angle;                  /* M1零电角度(rad; FOC_Init按 末页Flash>M1_ZERO_CONST>校准 优先级定值) */
-extern float M1_Zero_Spread;                     /* 最近一次校准ests三点圆极差(度; <10=可信=入库门槛) */
-extern uint8_t M1_Zero_FromFlash;                /* 本次开机零位来源: 1=末页Flash直读(没跑校准) 0=校准/常数 */
-extern volatile uint8_t M1_ReCal_Req;            /* 串口'zc'置1请求重校+入库, 主循环M1_Zero_ReCal_Service消费 */
 void Motor_en(void);
 void DRV_Fault_Init(void);                       /* DRV nFAULT脚初始化(PC14上拉输入) */
 float constrain(float amt, float low, float high);
@@ -86,8 +83,9 @@ float M1_IdLoop(void);                          /* Id→0闭环一步, 返回Vd(
 float M1_IqLoop(float iq_ref);                  /* Iq闭环一步, 返回Uq(输入M1_Iq_raw) */
 float M1_SpdLoop(float spd_ref_rpm);            /* 速度闭环一步, 返回Iq命令(输入目标rpm, 分频~470Hz) */
 void SpeedLoop_Init(void);                      /* 按main.c参数设定速度环PI(输出限幅=Iq限幅) */
+void M1_Fric_ID_Service(void);                  /* 开环摩擦自辨识: 4档(5/10/15/20rpm)×双向拖动测摩擦写RAM表(阻塞~15s) */
+uint8_t M1_Fric_AutoID_Hook(float spd_target);  /* 命令档自动辨识: 表空档首次命令→单点拖测~2s→热交接闭环(1=刚做过, 主循环跳斜坡) */
 void Check_Sensor(void);
-void M1_Zero_ReCal_Service(void);                /* 'zc'重校+入库服务(主循环每周期调用, 无请求零开销) */
 void FOC_Init(float power);
 float M1_electricAngle(void);
 

@@ -38,7 +38,7 @@ float M1_POS_RPMLIM = 30.0f;   /* 位置环输出限幅rpm */
    要更准可填X.X+13(同侧逼近死区残留, MODE5 e0验: 直接填≈77, +13≈90)。
    !!重装若动过磁铁/编码器: 串口发zc重校一次自动刷新入库(不用重新烧录)!!
    !!改本值会被Flash记录掩盖属正常; 要手动值生效须zc重校入库或清掉末页!! */
-float M1_ZERO_CONST = 139.4f;
+float M1_ZERO_CONST = 50.0f;
 
 /* ================= 测试模式选择 =================
    0 = 串口电流控制: 'B'+电流(A)+'\n' 设定目标Iq, 如 "B0.3\n" (负值 "B-0.3\n")
@@ -48,7 +48,7 @@ float M1_ZERO_CONST = 139.4f;
        出Iq命令→双电流环; rpm正=机械count增方向; 丢控超时目标归零
    4 = 开环电压旋转: 固定电压矢量匀速自转, 不闭电流环/编码器只观测不进控制;
        判功率路径+定相序方向(换板诊断): count连续增=相序对, 连续减=相序反(等效A/C或DIR错) */
-#define TEST_MODE  3   /* 新电机自检(11-16): 实测PP+校验零位+判DIR+闭环试转, 上电自动跑~30s */
+#define TEST_MODE  3   
 
 /*1=电机输出关(测电流采样静息噪声), 测完改0恢复 */
 #define NOISE_TEST_PWM_OFF  0
@@ -89,7 +89,7 @@ static uint8_t  cap_ts_primed = 0;
 #if TEST_MODE == 4
 /* ---- 开环电压旋转参数 ---- */
 #define OL_VOLTS   6.0f    /* 电压矢量幅值V(Check_Sensor校准5V已证能拖新电机) */
-#define OL_VEL     2.0f    /* 矢量电角速度rad/s ≈8.2rpm机械@PP7(校准2rad/s已证可拖, 放快3倍看count) */
+#define OL_VEL     4.0f    /* 矢量电角速度rad/s ≈8.2rpm机械@PP7(校准2rad/s已证可拖, 放快3倍看count) */
 #endif
 
 #if TEST_MODE == 5
@@ -116,7 +116,7 @@ static float vd_out = 0.0f;
 static float angle_out = 0.0f;
 
 int main(void)
-{
+   {
 	Serial_Init(115200);
 	Sonar_Link_Init(115200);   /* 声呐RS485链路(USART3 PB10/11+PB9方向)与调试口分线 */
 	Motor_en(); //电机使能
@@ -153,7 +153,7 @@ int main(void)
 #endif
 
 #if TEST_MODE == 1
-	/* ------- Iq阶梯测试: 目标带斜坡限速, 级间快速攀升 -------
+	/* ------- Iq阶梯测试: 目标带斜坡限速, 级间快速攀升 -------                                                                                                           
 	   观察CSV: Iq_raw应紧跟各级目标(0.1→0.8A), Uq为电流环输出电压;
 	   空载下电机会加速到电压天花板(反电动势顶满), 属电流模式正常现象 */
 	uint32_t cycle_cnt = 0;

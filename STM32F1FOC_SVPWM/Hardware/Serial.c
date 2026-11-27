@@ -7,6 +7,7 @@
  */
 
 #include "Serial.h"
+#include "mechzero.h"   /* M1_MechZero零位+M1_MechZero_Req zp请求(声呐角度相对化/标定) */
 
 uint32_t DMA_Rece_Buf1[100] = {0};
 
@@ -22,7 +23,7 @@ void Serial_SendFloatNumber(float FloatNumber,uint8_t Int_Length, uint8_t Float_
 void Serial_SendNumber(uint32_t Number, uint8_t Length);   /* 定义在本文件后部, ISR里要用 */
 
 extern uint8_t M1_Fric_En;   /* 摩擦包总开关, 定义在DFOC.c; 文本命令'F1/F0'切换(回退对照测试, 2026-11-14) */
-extern volatile uint8_t M1_ReCal_Req;   /* 零位重校请求, 定义在DFOC.c; 文本命令'zc'置位(重装后重校入库, 2026-11-18) */
+extern volatile uint8_t M1_Fric_ID_Req;   /* fi开环摩擦自辨识请求, 定义在DFOC.c(2026-11-24), M1_Fric_ID_Service消费 */
 
 /* 串口初始化: USART1, 波特率可配, PA9(TX)/PA10(RX), DMA接收 */
 void Serial_Init(uint32_t bound)
@@ -317,7 +318,9 @@ static void Sonar_HandleFrame(const uint8_t *f)
 		uint16_t dir  = f[14] | ((uint16_t)f[15] << 8);
 
 		Sonar_Mode = (mode == 1 || mode == 2) ? (uint8_t)mode : 0;
-		Sonar_TargetCnt = ang;
+		/* 干端发的是相对零位角(0~4095=0~360deg): +机械零位转回绝对count进位置环;
+		   &0xFFF兜住脏值。未标定zero=0时原样透传(与旧固件兼容) */
+		Sonar_TargetCnt = (uint16_t)((ang + M1_MechZero) & 0x0FFF);
 		Sonar_SpdCmd = (Sonar_Mode == 2) ? ((dir == 1) ? -(int16_t)rpm : (int16_t)rpm) : 0;
 	}
 	else if (type == 0x01)             /* 下行回读: 请求字须为0x0001 */
@@ -339,8 +342,12 @@ static void Sonar_HandleFrame(const uint8_t *f)
 	}
 	else
 	{
-		r[8] = (uint8_t)(M1_count & 0xFF);              /* 回读应答=当前磁编count */
-		r[9] = (uint8_t)(M1_count >> 8);
+		/* 回读应答=以机械零位为基准的相对角(count-zero)mod4096;
+		   !!必须显式&0x0FFF: uint16减法是mod65536回绕不是mod4096!!
+		   未标定zero=0时=裸count, 与旧固件逐字节兼容 */
+		uint16_t rel = (uint16_t)(((int)M1_count - (int)M1_MechZero) & 0x0FFF);
+		r[8] = (uint8_t)(rel & 0xFF);
+		r[9] = (uint8_t)(rel >> 8);
 	}
 	r[31] = 0x5A;
 	Sonar_SendReply(r, 32);
@@ -388,7 +395,31 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 		{
 			char cmd = str[start];
 			char tail = str[Usart1_Rec_Cnt-1];
-			if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f' || cmd == 'Z' || cmd == 'z') && (tail == '\n' || tail == '\r'))
+			if((cmd == 'z' || cmd == 'Z')
+			   && (start + 1 < Usart1_Rec_Cnt)          /* str为16B缓冲, 越界保护 */
+			   && (str[start+1] == 'p' || str[start+1] == 'P')
+			   && (tail == '\n' || tail == '\r'))
+			{
+				/* zp: 机械朝向零位标定+入库。只置标志——采样~1s阻塞+页擦20~40ms
+				   取指停摆, 必须主循环上下文做; MechZero_Service(主循环)消费:
+				   CCR归零制动→静止校验→采样均值→写末页Flash */
+				M1_MechZero_Req = 1;
+				Serial_SendString((char *)"# zp: queued, hold probe still\n");
+			}
+			else if((cmd == 'f' || cmd == 'F')
+				&& (start + 1 < Usart1_Rec_Cnt)
+				&& (str[start+1] == 'i' || str[start+1] == 'I')
+				&& (tail == '\n' || tail == '\r'))
+			{
+				/* fi: 开环摩擦自辨识(2026-11-24)。判稳学习门在黏滑态永不满足(匀速是
+				   学习的产出而非前提, 升速也救不了), 本命令即装即用填表: 相量开环
+				   恒流拖动+转子系Iq直读摩擦, 4档(5/10/15/20rpm)×双向~15s, 末尾短路
+				   制动。只置标志——整段阻塞必须主循环上下文做, M1_Fric_ID_Service
+				   (MODE3主循环)消费; 'F0\n'纯数字帧不受本分支影响(须在前) */
+				M1_Fric_ID_Req = 1;
+				Serial_SendString((char *)"# fi: queued, ~15s sweep 5/10/15/20rpm both ways\n");
+			}
+			else if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f') && (tail == '\n' || tail == '\r'))
 			{
 				float cmd_val;
 				i = start + 1;
@@ -411,16 +442,6 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 					M1_Fric_En = (cmd_val >= 0.5f) ? 1 : 0;
 					Serial_SendString(M1_Fric_En ? (char *)"# fric=1 learn+kick ON\n"
 					                             : (char *)"# fric=0 ROLLBACK const-FF no-kick\n");
-				}
-				else if (cmd == 'Z' || cmd == 'z')
-				{
-					/* 零位重校+入库(2026-11-18): 只置标志——校准是~5s阻塞任务(拖转子
-					   三点对齐+页擦除), 必须在主循环上下文做(ISR里擦Flash=取指停摆
-					   撞中断风暴); 主循环M1_Zero_ReCal_Service消费: 安全停机→校准
-					   →三点互差<10°自动写末页Flash。用途: 重装/换电机后重标一次,
-					   之后开机直读Flash不再校准 */
-					M1_ReCal_Req = 1;
-					Serial_SendString((char *)"# zc: recal+store queued (~5s, motor steps)\n");
 				}
 				else
 				{

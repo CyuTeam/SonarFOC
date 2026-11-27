@@ -7,7 +7,7 @@
 #include "stm32f10x.h"
 #include "DFOC.h"
 #include "Serial.h"
-#include "zerostore.h"
+#include "TIM.h"      /* TIM2_Flag: fi拖动循环节拍(同主环消费方式) */
 #include <stdio.h>
 
 /* 数学常量 */
@@ -24,9 +24,7 @@ struct Current_Sensor Current_Sensor1 = {1};
 
 float voltage_power_supply = 0;         /* 母线电压(FOC_Init设定) */
 float UQ_LIMIT_BENCH = 8.0f;            /* 台架Uq限幅V(瓶颈=电流采样量程±1.65A, 低速工况够用) */
-float M1_zero_elc_Angle = 0;            /* M1零电角度(Flash直读/校准值, 见FOC_Init零位来源优先级) */
-float M1_Zero_Spread = 999.0f;          /* 最近一次校准ests三点圆极差(度; <10=可信, 入库门槛) */
-uint8_t M1_Zero_FromFlash = 0;          /* 本次开机零位来源: 1=末页Flash直读 0=校准/常数(遥测) */
+float M1_zero_elc_Angle = 0;            /* M1零电角度(上电校准值) */
 float M1_Iq_raw = 0;                    /* M1原始Iq电流(遥测) */
 float M1_Id_raw = 0;                    /* M1原始Id电流(遥测) */
 float M1_Uq = 0;                        /* M1当前输出Uq(V, 遥测) */
@@ -121,7 +119,7 @@ void CurrentLoop_Init(void)
 static float   fric_pos[FRIC_N], fric_neg[FRIC_N];   /* 各档摩擦电流A(目标系, 带符号) */
 static uint8_t fric_pos_ok[FRIC_N], fric_neg_ok[FRIC_N];
 float M1_FF_Learned = 0;                   /* 遥测: 当前目标档学习值(0=空表回退常数FF) */
-uint8_t M1_Fric_En = 1;                    /* 摩擦包总开关(串口F命令, 2026-11-14): 1=学习+查表
+uint8_t M1_Fric_En = 0;                    /* 摩擦包总开关(串口F命令, 2026-11-14): 1=学习+查表
                                                +kick(默认现行为); 0=回退对照原版(不写表+FF恒回
                                                常数M1_SPD_FF+kick停用)=2026-11-11前行为, 掉电
                                                重启自动回1, 对照实验不污染默认交付 */
@@ -202,13 +200,230 @@ static void M1_StickKick(float spd_ref_rpm)  /* 仅速度环PI节拍(~1ms)调用
 	M1_Kick_Amp = s_kick;
 }
 
-/* 速度环分频: 15分频执行(=1kHz@15kHz控制环, PI节拍=1ms)。
-   2026-11-17定案: 主循环实为15kHz(pwm.c TIM2 72M/(2*2400)), 旧注释"3.1kHz控制环/3分频"
-   是陈年错误——3分频下节拍实为0.2ms, 按拍数计数的时序全缩水5倍: 测速窗1.8ms(量化8rpm/LSB,
-   10rpm目标在噪声里游泳)+kick触发40ms且stall判定被噪声穿透→低速黏滑窜动→零位小偏差下
-   失锁正反馈→满电压疯转(-660rpm/Vd饱和, 11-17 V10实测CSV锤死)。改15恢复全部设计时序。
-   注: PI的Ts走SysTick实测dt自适应, Kp/Ki手调值不受影响 */
-#define SPD_DIV  15
+/* ============ 开环摩擦自辨识("fi"命令, 2026-11-24) ============
+   背景: 判稳学习门(|err|<2rpm持续~1s)在黏滑态永不满足——匀速是学习的产出而非
+   前提, 参数不对时升速也匀不了(11-24实测定论)→表恒空→常数FF欠补, 自举死锁。
+   本法反转前提, 不依赖闭环匀速: 双电流环挂在"自带斜坡的驱动相量系"上恒流拖动
+   (开环速度+闭环电流), 转子以负载角δ落后跟随; 恒速下转子系Iq=I·cosδ=
+   克服全部阻力的摩擦电流, 与δ无关, 无负载角偏差——把"开环能匀转"严格化成测量。
+   转速只做事后核验(窗口平均转速/方向/失步污染占比), 全程不进任何稳态条件。
+   流程: 4档(5/10/15/20rpm)×双向, 每档settle建随+hold取均值; 拖动电流自适应:
+   下一档1.5×上档实测摩擦起步, 失步/失速×1.4升档重试(≤4次, 顶0.9A)。
+   坐标: 写表值v=M1_DIR×iq_转子系(目标系, 与判稳学习同构)。
+   期限: 表只进RAM不进Flash(掉电清空回退常数FF, 旧装配错误值永不带入新装配,
+   哲学同判稳学习); 整段阻塞~15s(探头双向各转数秒, 末尾短路制动), zp同款
+   "ISR置标志+主循环消费", TIM2_Flag由本服务内循环消费, 遥测暂停无害。
+   附带自检: 电零位/DIR坏→拖动失步→全FAIL, fail=8即帧错信号(先跑MODE5)。 */
+volatile uint8_t M1_Fric_ID_Req = 0;   /* USART1 ISR置1(fi命令), M1_Fric_ID_Service消费 */
+
+#define FI_N_GEAR       4
+static const float fi_gears[FI_N_GEAR] = {5.0f, 10.0f, 15.0f, 20.0f};
+#define FI_SETTLE0_S    0.6f    /* 首点从静止起拖的建随窗口 */
+#define FI_SETTLE_S     0.4f    /* 档间变速建随 */
+#define FI_SETTLE_REV_S 0.8f    /* 顶部换向过渡(负载角扫过±180°再捕获) */
+#define FI_HOLD_S       1.2f    /* 取数窗口 */
+#define FI_IQ_MIN       0.20f   /* 拖动电流起步下限A */
+#define FI_IQ_MAX       0.90f   /* 升档上限(留电流采样量程余量) */
+#define FI_RETRY_MAX    4
+#define FI_SLIP_RAD     1.396f  /* 瞬时负载角超此(~80°)=失步污染样本 */
+#define FI_TAINT_FRAC   0.05f   /* 污染时比超5%=该次作废(升档重试) */
+#define FI_RPM_LO       0.5f    /* 核验: hold段平均转速∈[0.5,1.6]×档速且方向对 */
+#define FI_RPM_HI       1.6f
+
+/* 单点拖动: s=电角系行进符号(=M1_DIR×方向d), 档速rpm, 拖动电流iq_drv;
+   返回1=有效(*p_fric=目标系摩擦电流A, *p_deg=平均负载角度) */
+static uint8_t fi_drag(float s, float gear_rpm, float iq_drv, float settle_s,
+                       float *p_fric, float *p_deg)
+{
+	float we = gear_rpm * (2.0f * PI / 60.0f) * (float)M1_PP;   /* 电角速度rad/s */
+	float ang_d, uq_o = 0.0f, vd_o = 0.0f, id_df, iq_df, id_r, iq_r;
+	float t_el = 0.0f, sum_v = 0.0f, sum_t = 0.0f, taint_t = 0.0f, sum_d = 0.0f;
+	uint32_t ts_last = SysTick->VAL;
+	uint16_t cnt0 = 0;
+	uint8_t in_hold = 0;
+
+	ang_d = M1_electricAngle();   /* 相量从转子当前电角起步: 励磁无突跳 */
+	while (t_el < settle_s + FI_HOLD_S)
+	{
+		float dt, th_r, dlt;
+		if (!TIM2_Flag) continue;
+		TIM2_Flag = 0;
+		{
+			uint32_t ts_now = SysTick->VAL;
+			dt = (float)((ts_last - ts_now) & 0xFFFFFF) / 9.0f * 1e-6f;
+			ts_last = ts_now;
+			if (dt <= 1e-5f || dt > 1e-3f) dt = 6.67e-5f;   /* SysTick护栏: 名义15kHz */
+		}
+		t_el += dt;
+
+		/* 输出上周期电压 → 推进相量 → 采集 → 驱动系电流环算下周期(节拍同主环) */
+		SetPhaseVoltage(vd_o, uq_o, ang_d);
+		ang_d = normalizeAngle(ang_d + s * we * dt);
+		th_r = M1_electricAngle();               /* 1次I2C: 刷新M1_count+转子电角 */
+		GetPhaseCurrent(&Current_Sensor1);
+		/* 驱动系Park+双电流环: 把(0, s·iq_drv)钉在相量系(恒流拖动); PI_Update
+		   用现成电流环(增益/限幅/抗饱和全套白拿), 帧错时此处先失步 */
+		cal_IdIq(Current_Sensor1.I_a, Current_Sensor1.I_b, ang_d, &id_df, &iq_df);
+		vd_o = PI_Update(&M1_ID_PI, 0.0f - id_df);
+		uq_o = PI_Update(&M1_IQ_PI, s * iq_drv - iq_df);
+		/* 转子系Park: iq_r=真实出力电流(负载角已折入), 目标系坐标v */
+		cal_IdIq(Current_Sensor1.I_a, Current_Sensor1.I_b, th_r, &id_r, &iq_r);
+
+		if (!in_hold && t_el >= settle_s) { in_hold = 1; cnt0 = M1_count; }
+		if (in_hold)
+		{
+			dlt = ang_d - th_r;
+			while (dlt > PI)  dlt -= 2.0f * PI;
+			while (dlt < -PI) dlt += 2.0f * PI;
+			if (fabsf(dlt) < FI_SLIP_RAD)
+			{ sum_v += (float)M1_DIR * iq_r * dt; sum_t += dt; sum_d += fabsf(dlt) * dt; }
+			else taint_t += dt;
+		}
+	}
+
+	/* 事后核验(不依赖匀速, 只查"确实在按档速方向转且没失步"):
+	   方向: 电角行进s ↔ count方向 = s·M1_DIR(=目标方向d) */
+	{
+		int dc = (int)M1_count - (int)cnt0;
+		float rpm, fric;
+		if (dc > 2048) dc -= 4096; else if (dc < -2048) dc += 4096;
+		rpm = (float)dc * (60.0f / 4096.0f) / FI_HOLD_S;
+		fric = (sum_t > 1e-3f) ? sum_v / sum_t : 0.0f;
+		if (sum_t < 0.6f * FI_HOLD_S
+		    || taint_t > FI_TAINT_FRAC * FI_HOLD_S
+		    || rpm * s * (float)M1_DIR <= 0.0f
+		    || fabsf(rpm) < FI_RPM_LO * gear_rpm || fabsf(rpm) > FI_RPM_HI * gear_rpm
+		    || fric * s * (float)M1_DIR < 0.03f)
+			return 0;
+		*p_fric = fric;
+		*p_deg = sum_d / sum_t * (180.0f / PI);
+		return 1;
+	}
+}
+
+/* 单档辨识(含升档重试): 返回1=写表成功; *p_I穿始终携带下一档起步电流
+   (成功=1.5×实测摩擦, 失败=升档值——重摩擦趋势带到下一档) */
+static uint8_t fi_point(int dir, float gear_rpm, float settle_s, float *p_I, uint8_t idx)
+{
+	static char pline[72];
+	float s = (float)M1_DIR * (float)dir;
+	float *tbl = (dir > 0) ? fric_pos : fric_neg;
+	uint8_t *okv = (dir > 0) ? fric_pos_ok : fric_neg_ok;
+	float iq_try = *p_I, fric = 0.0f, deg = 0.0f;
+	uint8_t ok = 0;
+	int att, len;
+
+	for (att = 0; att < FI_RETRY_MAX; att++)
+	{
+		if (fi_drag(s, gear_rpm, iq_try, settle_s, &fric, &deg)) { ok = 1; break; }
+		iq_try = (iq_try * 1.4f >= FI_IQ_MAX) ? FI_IQ_MAX : iq_try * 1.4f;
+		*p_I = iq_try;
+	}
+	if (ok)
+	{
+		tbl[idx] = fric; okv[idx] = 1;
+		*p_I = constrain(1.5f * fabsf(fric), FI_IQ_MIN, FI_IQ_MAX);
+	}
+	len = sprintf(pline, "# fi: %s%.0frpm I=%.2f F=%.3fA d=%.0fdeg %s\n",
+	              (dir > 0) ? "+" : "-", (double)gear_rpm, (double)iq_try,
+	              (double)fric, (double)deg, ok ? "ok" : "FAIL");
+	Serial_SendBuf((uint8_t *)pline, len);
+	return ok;
+}
+
+/* fi主循环服务: 消费M1_Fric_ID_Req, 正向5→20再反向20→5, 末尾制动+恢复态 */
+void M1_Fric_ID_Service(void)
+{
+	static char sline[112];
+	static const uint8_t gidx[FI_N_GEAR] = {0, 3, 5, 8};   /* 档速→表档: (rpm-4)/2 */
+	float cur_I;
+	int i, len, nfail = 0;
+
+	if (!M1_Fric_ID_Req) return;
+	M1_Fric_ID_Req = 0;
+	if (M1_DRV_Fault)
+	{
+		Serial_SendString((char *)"# fi: ABORT drv-fault\n");
+		return;
+	}
+
+	cur_I = constrain(1.5f * fabsf(M1_SPD_FF), FI_IQ_MIN, FI_IQ_MAX);
+	for (i = 0; i < FI_N_GEAR; i++)          /* 正向 5→20(首点从静止建随) */
+		if (!fi_point(1, fi_gears[i], (i == 0) ? FI_SETTLE0_S : FI_SETTLE_S, &cur_I, gidx[i]))
+			nfail++;
+	for (i = FI_N_GEAR - 1; i >= 0; i--)     /* 反向 20→5(顶部换向长建随) */
+		if (!fi_point(-1, fi_gears[i], (i == FI_N_GEAR - 1) ? FI_SETTLE_REV_S : FI_SETTLE_S, &cur_I, gidx[i]))
+			nfail++;
+
+	/* 收尾: 撤励→短路制动300ms( zp同款, 持续读角度喂AS5600滤波)→清PI/遥测恢复态 */
+	SetPhaseVoltage(0, 0.0f, 0.0f);
+	M1_PWM_A(0); M1_PWM_B(0); M1_PWM_C(0);
+	{
+		uint16_t t;
+		for (t = 0; t < 300; t += 5) { (void)M1_electricAngle(); delay_ms(5); }
+	}
+	M1_ID_PI.integ = 0.0f;  M1_ID_PI.primed = 0;
+	M1_IQ_PI.integ = 0.0f;  M1_IQ_PI.primed = 0;
+	M1_SPD_PI.integ = 0.0f; M1_SPD_PI.primed = 0;
+	M1_Spd_IqCmd = 0.0f;    M1_Spd_rpm = 0.0f;
+
+	len = sprintf(sline, "# fi: done fail=%d pos=%.2f/%.2f/%.2f/%.2f neg=%.2f/%.2f/%.2f/%.2f%s\n",
+	              nfail,
+	              (double)fric_pos[0], (double)fric_pos[3], (double)fric_pos[5], (double)fric_pos[8],
+	              (double)fric_neg[0], (double)fric_neg[3], (double)fric_neg[5], (double)fric_neg[8],
+	              M1_Fric_En ? "" : " (fric=0: FF/kick OFF)");
+	Serial_SendBuf((uint8_t *)sline, len);
+}
+
+/* ============ 命令档自动辨识钩("即装即用", 2026-11-24二) ============
+   首次收到某档速度命令(该档表空且本上电未尝试)→先开环拖~2s测该档摩擦→
+   热交接回闭环, 不停机: 速度环按"当前转速≈档速"预置(积分器清零重入,
+   IqCmd从0按5A/s斜坡爬回FF≈摩擦, 缺口~26ms可忽略), 电流环积分器保留
+   (拖动末帧驱动系≈转子系, 电压连续), FF下一拍即走新学值。
+   失败不自动重试(记"试过"标志, 免失步电机反复抽动)——手动fi仍可全档重测。
+   门控: M1_Fric_En=0(F0回退对照)不触发; |目标|∈[4,44)rpm才有表档,
+   档外速度(<4rpm黏滑区/超44)照旧常数FF+kick; 位置模式由main.c侧过滤。 */
+static uint8_t auto_done_pos[FRIC_N], auto_done_neg[FRIC_N];
+
+uint8_t M1_Fric_AutoID_Hook(float spd_target)
+{
+	float a = fabsf(spd_target);
+	uint8_t idx, dir;
+	uint8_t *done, *okv;
+	float iq0;
+
+	if (!M1_Fric_En) return 0;
+	if (a < FRIC_MIN_RPM || a >= FRIC_MIN_RPM + FRIC_N * FRIC_STEP_RPM) return 0;
+	/* 旋转中不拖(11-24实测: 10→5直接切会抽, 10→0→5不抽): 相量速率阶跃后转子绕相量
+	   打转(相对5rpm×7PP≈6.6电圈/s, ±0.3A力矩反复抽打), 滑窗判定还全判失步→升档重试再抽。
+	   换档交给闭环斜坡缓降; 该档留到下次静止起步再学(静止进入负载角从0°柔和建立, 平滑) */
+	if (fabsf(M1_Spd_rpm) > 2.0f) return 0;
+	idx = (uint8_t)((a - FRIC_MIN_RPM) / FRIC_STEP_RPM);
+	dir = (spd_target >= 0.0f) ? 1 : -1;
+	done = (dir > 0) ? auto_done_pos : auto_done_neg;
+	okv  = (dir > 0) ? fric_pos_ok  : fric_neg_ok;
+	if (okv[idx] || done[idx]) return 0;   /* 已学到/本上电已试过 */
+	done[idx] = 1;
+
+	iq0 = constrain(1.5f * fabsf(M1_SPD_FF), FI_IQ_MIN, FI_IQ_MAX);
+	fi_point(dir, a, FI_SETTLE0_S, &iq0, idx);
+
+	/* 热交接(成败都做: 种子转速≈档速, 偏差交给闭环数拍内收敛) */
+	M1_SPD_PI.integ = 0.0f;  M1_SPD_PI.primed = 0;
+	M1_Spd_IqCmd = 0.0f;
+	M1_Spd_rpm = (float)dir * a;
+	return 1;
+}
+
+/* 速度环分频: 3分频执行(=987Hz@2.96kHz主环, PI节拍~1.01ms≈设计1kHz)。
+   !!2026-11-24 MODE2 ts_us列实测定案: 主循环~338µs/拍=2.96kHz, 不是15kHz!!
+   (TIM2确为15kHz, pwm.c 72M/(2*2400); 但循环体338µs跑不完67µs周期, TIM2_Flag
+   布尔合并每~5拍执行1次; MODE5注释337µs互证)。11-17"改15"的前提(主环15kHz)不成立:
+   div15实际=197Hz速度环——kick触发1.01s/包络253/507/761ms/判稳5.07s/测速窗40.5ms
+   全慢5倍, 反馈滞后~50ms→Kp高了在过期转速上刹车泵出2-3Hz摆锤(Uq/Vd双顶-8,
+   11-24 CSV), Kp低了无人接(0.0001锤死), 5rpm无可用水Kp。11-11摩擦包/kick正是
+   div3下整定的, 本值即回归。注: PI的Ts走SysTick实测dt自适应不受影响 */
+#define SPD_DIV  1
 
 /* 测速滑窗长度(速度环节拍数): 差分窗=(N-1)×节拍; 9→7.8ms→量化1.9rpm/LSB(15rpm≈8LSB);
    加长降量化但增滞后; 需求放宽到15rpm后允许缩窗, Kp天花板随之抬升 */
@@ -544,88 +759,13 @@ void Check_Sensor(void)
 
 	M1_zero_elc_Angle = normalizeAngle((est[0] + est[1] + est[2]) / 3.0f * (PI / 180.0f));
 
-	/* 三点圆极差=可信度直读: 排序后最大空档的补角。不能用平面max-min——ests各自
-	   折到±180°, 真散布20°跨±180°时会虚报340°(2026-11-18入库门槛用它) */
-	{
-		float x1 = est[0], x2 = est[1], x3 = est[2], t;
-		float g1, g2, g3, gmax;
-		if (x1 > x2) { t = x1; x1 = x2; x2 = t; }
-		if (x2 > x3) { t = x2; x2 = x3; x3 = t; }
-		if (x1 > x2) { t = x1; x1 = x2; x2 = t; }
-		g1 = x2 - x1;  g2 = x3 - x2;  g3 = 360.0f - (x3 - x1);
-		gmax = (g1 > g2) ? g1 : g2;
-		if (gmax < g3) gmax = g3;
-		M1_Zero_Spread = 360.0f - gmax;
-	}
-
 	SetPhaseVoltage(0, 0, 0);
 	delay_ms(200);
 
-	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f spread=%.1f deg\n",
+	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f deg\n",
 	              (double)est[0], (double)est[1], (double)est[2],
-	              (double)(M1_zero_elc_Angle * 180.0f / PI), (double)M1_Zero_Spread);
+	              (double)(M1_zero_elc_Angle * 180.0f / PI));
 	Serial_SendBuf((uint8_t *)zline, len);
-}
-
-/* ============ 零位校准+自动入库(2026-11-18) ============
-   校准后三点互差<10°(既有可信判据)才写末页Flash——防把垃圾值固化进去;
-   离散大只打印不入库(下次开机自动回退: Flash有效用Flash/空则常数或重校)。
-   擦写前提: 三相CCR已归零(F1擦页20~40ms取指停摆, PWM冻结在零矢量才安全);
-   调用点(FOC_Init零位分支/串口'zc'服务)都满足——开机路径TIM2中断未开,
-   运行路径服务函数先清目标+清积分器+归零CCR。 */
-static void ZeroCal_RunAndStore(void)
-{
-	static char sline[96];   /* fallback行长(~76字符)超64, 放宽 */
-	int len;
-
-	Check_Sensor();   /* 内部打印"# zero v3"行(含spread), 电机被拖三点~4s */
-
-	if (M1_Zero_Spread <= 10.0f)
-	{
-		uint8_t ok;
-		M1_PWM_A(0); M1_PWM_B(0); M1_PWM_C(0);   /* 擦写前三相归零CCR(Check_Sensor结尾停在共模50%) */
-		delay_ms(1);
-		ok = ZeroStore_Write(M1_zero_elc_Angle * (180.0f / PI), M1_Zero_Spread);
-		len = sprintf(sline, "# zero: %s flash %.1fdeg spread=%.1f\n",
-		              ok ? "stored->" : "WRITE FAIL(ram only)",
-		              (double)(M1_zero_elc_Angle * 180.0f / PI), (double)M1_Zero_Spread);
-	}
-	else
-	{
-		/* 离散大=校准不可信: 不入库(下次开机自动重试); 若常数>0则应急回退常数
-		   (2026-11-17定案的已知好值, 比离散值安全), 0=保留本次校准值用 */
-		extern float M1_ZERO_CONST;
-		if (M1_ZERO_CONST > 0.0f)
-		{
-			M1_zero_elc_Angle = M1_ZERO_CONST * PI / 180.0f;
-			len = sprintf(sline, "# zero: spread=%.1f>10deg NOT stored, fallback ZERO_CONST=%.1f (zc retry)\n",
-			              (double)M1_Zero_Spread, (double)M1_ZERO_CONST);
-		}
-		else
-		{
-			len = sprintf(sline, "# zero: spread=%.1f>10deg NOT stored, using cal value (power-cycle & recal)\n",
-			              (double)M1_Zero_Spread);
-		}
-	}
-	Serial_SendBuf((uint8_t *)sline, len);
-}
-
-/* 串口'zc'重校服务(Serial.c置M1_ReCal_Req, 主循环消费; 阻塞~5s):
-   先安全停机(目标清零+各级积分器清+零矢量)再校准入库, 返回后控制自然续跑
-   (PI的Ts有SysTick实测dt合法性窗, 5s间隙自动按标称Ts重启, 不需善后) */
-volatile uint8_t M1_ReCal_Req = 0;
-
-void M1_Zero_ReCal_Service(void)
-{
-	extern float M1_Spd_Cmd;
-	if (!M1_ReCal_Req) return;
-	M1_ReCal_Req = 0;
-
-	M1_Spd_Cmd = 0.0f;                                  /* 目标归零(命令层) */
-	M1_SPD_PI.integ = 0.0f;  M1_Spd_IqCmd = 0.0f;       /* 清各级积分器(与0速撤PWM沿同款) */
-	M1_IQ_PI.integ = 0.0f;   M1_ID_PI.integ = 0.0f;
-	M1_PWM_A(0); M1_PWM_B(0); M1_PWM_C(0);              /* 零矢量停机(短路制动) */
-	ZeroCal_RunAndStore();
 }
 
 /* FOC系统初始化: 电流环增益 → 速度环增益 → PWM(中心对齐) → ADC注入组 → 电流零飘 → 编码器 → 零位校准
@@ -642,31 +782,13 @@ void FOC_Init(float power)
 	AD_Init();
 	CurrSense_Init(&Current_Sensor1);
 	AS5600_Init();
-	/* 零位来源优先级(2026-11-18二修): ①末页Flash记录(zerostore, 直读不震)
-	   ②Flash空=首次烧录→立即v3三点校准+达标自动入库(不等zc——首烧只震这一次,
-	   之后开机永远走①)。M1_ZERO_CONST不再参与开机优先级, 只当校准离散>10°
-	   时的应急回退(ZeroCal_RunAndStore内)。M1_Skip_Cal(MODE4开环)=零位恒0不用。
-	   !!重装(动过磁铁/编码器)后Flash值作废: 串口'zc'重校一次即刷新入库!!
-	   !!改main.c的ZERO_CONST会被Flash记录掩盖属正常; 要让手动值生效须'zc'
-	   重校入库或调试器ZeroStore_ErasePage清掉末页!! */
+	/* 固定零位开关(main.c M1_ZERO_CONST, 2026-11-17): >0=跳开机校准直接用死值
+	   (上电不震+零位不再随校准质量波动); 0=跑v3三点校准(上电打"# zero v3"行可抄数) */
 	{
-		struct ZeroRec zr;
-		static char zline[72];
-		int len;
-		if (M1_Skip_Cal)
-		{
-			/* 开环/纯Flash测试: 零位不用, 恒0(原行为; 不校准也不写Flash) */
-		}
-		else if (ZeroStore_Read(&zr))
-		{
-			M1_zero_elc_Angle = (float)zr.zero_d10 * 0.1f * (PI / 180.0f);
-			M1_Zero_FromFlash = 1;
-			len = sprintf(zline, "# zero: flash %.1fdeg spread=%.1f boots=%u (no cal)\n",
-			              (double)((float)zr.zero_d10 * 0.1f),
-			              (double)((float)zr.spread_d10 * 0.1f), (unsigned)zr.boots);
-			Serial_SendBuf((uint8_t *)zline, len);
-		}
-		else
-			ZeroCal_RunAndStore();   /* 首次烧录(末页空): 立即校准+自动入库 */
+		extern float M1_ZERO_CONST;
+		if (M1_ZERO_CONST > 0.0f)
+			M1_zero_elc_Angle = M1_ZERO_CONST * PI / 180.0f;
+		else if (!M1_Skip_Cal)
+			Check_Sensor();
 	}
 }

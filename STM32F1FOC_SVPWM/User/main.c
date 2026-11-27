@@ -7,10 +7,10 @@
 
 #include "stm32f10x.h"                  // Device header
 #include "DFOC.h"
-#include "zerostore.h"
 #include "TIM.h"
 #include "Protocol.h"
 #include "Serial.h"
+#include "mechzero.h"   /* 探头机械朝向零位: 上电Flash直读+主循环zp标定服务 */
 
 #define    PI    3.14159265359f
 extern uint16_t M1_count;   /* AS5600原始count(位置模式用) */
@@ -22,33 +22,29 @@ float M1_LS = 0.0021f;             /* 相电感H(同轮拟合2.10mH, 区间1.7~2
 float M1_CUR_BW = 800.0f;          /* 电流环带宽rad/s */
 
 /* 速度环参数(现场整定), 铁律: Ki≤Kp/(2·Tf) */
-float M1_SPD_KP = 0.010f;         /* 连续破摩门槛Kp≥(0.19−FF)/err15: FF0.13时=0.004, 取2倍余量;
-                                      0.0395=门槛10倍, 多出9倍全是冲刹抖动摆幅 */
-float M1_SPD_KI = 0.0125f;
-float M1_SPD_TF = 0.008f;         /* 测速LPF时间常数s(链v2: 窗7.8ms+Tf8ms, 总滞后25→14ms) */
+float M1_SPD_KP = 0.03f;          
+float M1_SPD_KI = 0.0f; 
+float M1_SPD_TF = 0.008f;           /* 测速LPF时间常数s(链v2: 窗7.8ms+Tf8ms, 总滞后25→14ms) */
 float M1_SPD_FF = 0.13f;          /* 0.13=实测运行摩擦带上沿, 盖Stribeck肩部; 0.11时低速肩欠喂复冻 */
 float M1_POS_KP = 0.05f;       /* 位置环P增益rpm/count(模式1: 100count误差->5rpm) */
 float M1_POS_RPMLIM = 30.0f;   /* 位置环输出限幅rpm */
 
-/* 应急零位常数(度), 2026-11-18二修后只在一个场合生效: 开机/zc校准的ests三点
-   极差>10°(校准不可信)时回退用本值(2026-11-17定案的已知好值), 不入库——下次
-   开机自动重试校准直到入库成功。正常开机优先级=末页Flash记录(直读不震)→
-   首次烧录末页空→立即自动校准+入库(首烧只震这一次)。
-   定值流程(2026-11-17原版): 置0烧录→上电抄"# zero v3"行的zero=X.X→填回。
+/* 固定零位常数(度): >0=开机跳校准直接用此值(上电不震, 零位不随校准质量波动);
+   0=跑v3三点校准。定值流程(2026-11-17): 置0烧录→上电抄"# zero v3: ... zero=X.X"行
+   (ests三点互差<10°=校准可信, 离散大=重上电再校)→本值填抄到的X.X→再烧即定案。
    要更准可填X.X+13(同侧逼近死区残留, MODE5 e0验: 直接填≈77, +13≈90)。
-   !!重装若动过磁铁/编码器: 串口发zc重校一次自动刷新入库(不用重新烧录)!!
-   !!改本值会被Flash记录掩盖属正常; 要手动值生效须zc重校入库或清掉末页!! */
-float M1_ZERO_CONST = 139.4f;
+   !!重装若动过磁铁/编码器, 此值作废重标(重装后若V10飞转/堵转嗡震第一嫌疑就是它)!! */
+float M1_ZERO_CONST = 350.9f;
 
 /* ================= 测试模式选择 =================
    0 = 串口电流控制: 'B'+电流(A)+'\n' 设定目标Iq, 如 "B0.3\n" (负值 "B-0.3\n")
-   1 = Iq阶梯测试(自动0.1A→IQ_LIMIT_BENCH, 验证电流环跟踪/超调/电压天花板; 50Hz遥测只看稳态)
+   1 = Iq阶梯测试(自动0.1A→IQ_LIMIT_BENCH, =验证电流环跟踪/超调/电压天花板; 50Hz遥测只看稳态)
    2 = 阶跃捕获: Iq无斜坡阶跃, 按实际控制频率记暂态入RAM后慢速吐CSV(调电流环看超调用)
    3 = 串口速度控制: 'V'+转速(rpm)+'\n' 设定目标, 如 "V500\n"; 级联速度环(470Hz)
        出Iq命令→双电流环; rpm正=机械count增方向; 丢控超时目标归零
    4 = 开环电压旋转: 固定电压矢量匀速自转, 不闭电流环/编码器只观测不进控制;
        判功率路径+定相序方向(换板诊断): count连续增=相序对, 连续减=相序反(等效A/C或DIR错) */
-#define TEST_MODE  3   /* 新电机自检(11-16): 实测PP+校验零位+判DIR+闭环试转, 上电自动跑~30s */
+#define TEST_MODE  3    /* 新电机自检(11-16): 实测PP+校验零位+判DIR+闭环试转, 上电自动跑~30s */
 
 /*1=电机输出关(测电流采样静息噪声), 测完改0恢复 */
 #define NOISE_TEST_PWM_OFF  0
@@ -88,8 +84,8 @@ static uint8_t  cap_ts_primed = 0;
 
 #if TEST_MODE == 4
 /* ---- 开环电压旋转参数 ---- */
-#define OL_VOLTS   6.0f    /* 电压矢量幅值V(Check_Sensor校准5V已证能拖新电机) */
-#define OL_VEL     2.0f    /* 矢量电角速度rad/s ≈8.2rpm机械@PP7(校准2rad/s已证可拖, 放快3倍看count) */
+#define OL_VOLTS   2.0f    /* 电压矢量幅值V(Check_Sensor校准5V已证能拖新电机) */
+#define OL_VEL     2.5f    /* 矢量电角速度rad/s ≈8.2rpm机械@PP7(校准2rad/s已证可拖, 放快3倍看count) */
 #endif
 
 #if TEST_MODE == 5
@@ -119,12 +115,13 @@ int main(void)
 {
 	Serial_Init(115200);
 	Sonar_Link_Init(115200);   /* 声呐RS485链路(USART3 PB10/11+PB9方向)与调试口分线 */
+	MechZero_Init();           /* 机械朝向零位: 末页Flash直读(只读不擦); 无记录zero=0+提示zp */
 	Motor_en(); //电机使能
 #if TEST_MODE == 4
 	M1_Skip_Cal = 1;   /* 开环旋转不闭环不用零位: 跳过开机三点对齐(免上电先震两下);
 	                      代价: 零位=0, 遥测Id/Iq列投影无意义, 开环判读只看count/相电流 */
 #endif
-	FOC_Init(24.1f);   /* 母线电压V(2026-11-09电源改24V; !!万用表实测后精调!!——
+	FOC_Init(15.4f);   /* 母线电压V(2026-11-09电源改24V; !!万用表实测后精调!!——
 	                     错标的后果: 实际输出电压=命令×(实测/填写), 填11.6实测24即增益×2.07
 	                     →电流环等效带宽翻倍欠阻尼震荡+在环R虚瘦(5.0→8.3Ω教训的反向版) */
 	/* 电流采样零飘基线(counts, 1000次平均): 遥测adcIA/adcIB列静息时应围绕此值 */
@@ -320,18 +317,16 @@ int main(void)
 #define STOP0_PWM_OFF  1
 	uint8_t pwm_coast = 1;    /* 1=0速撤输出中(初值1: 上电目标0即静止); 恢复沿从此标志判 */
 	float spd_now = 0;        /* 斜坡限速后的实际目标(rpm) */
+	float spd_cmd_last = -9999.0f;   /* 上一拍命令目标(档位切换检测, 见下方停机协议) */
+	uint8_t gear_stop = 0;    /* 1=档位切换停机期: 强制无输出滑停, 转速<1rpm放行重爬 */
 
 	while(1)
 	{
+		MechZero_Service();   /* zp标定请求: 停输出+静止校验+写Flash(阻塞~1s, 期间TIM2_Flag重复置位无碍) */
+		M1_Fric_ID_Service();   /* fi请求: 开环摩擦自辨识(阻塞~15s, 期间控制环由其内部接管, 结束制动清积分) */
 		if (TIM2_Flag)
 		{
 			TIM2_Flag = 0;
-
-			/* 0. 'zc'零位重校服务(2026-11-18): 串口置位则安全停机+三点校准
-			   +达标自动写末页Flash(阻塞~5s), 之后控制自然续跑;
-			   Flash测试钩子ZS_Dbg_Req(调试器置1写测试记录/2擦页)一并服务 */
-			M1_Zero_ReCal_Service();
-			ZeroStore_Debug_Service();
 
 			/* 1. 立即输出上周期结果(Vd/Uq均来自电流环);
 			   0速撤输出中: 三相CCR恒0=零矢量(与DRV互锁同款), 绕过SVPWM不产生开关沿 */
@@ -366,6 +361,29 @@ int main(void)
 				else                      spd_target = 0.0f;
 			}
 
+			/* 档位切换停机协议(11-24定案, 用户方案"先PWM无输出再换档"): 命令变更
+			   ≥1rpm且在转→gear_stop置位: 强制无输出短路滑停(spd_ref=0期kick不武装,
+			   干净停), 停稳<1rpm才放行→从0爬坡(kick破摩)。闭环制动在黏滑区仍会抽,
+			   无输出滑停最干净(同实测平滑的10→0→5路径);
+			   代价: 每次切档~4s(制动~1s+爬坡3.2s@1.58rpm/s), 遥测target列可见0→5爬坡 */
+			if (!(Sonar_Link_Alive && Sonar_Mode == 1)
+			    && (spd_target - spd_cmd_last > 1.0f || spd_cmd_last - spd_target > 1.0f)
+			    && fabsf(M1_Spd_rpm) > 1.0f)
+				gear_stop = 1;
+			spd_cmd_last = spd_target;
+			if (gear_stop)
+			{
+				spd_now = 0.0f;                                /* 停机期不爬坡, kick保持不武装 */
+				if (fabsf(M1_Spd_rpm) < 1.0f) gear_stop = 0;   /* 停稳放行 */
+			}
+
+			/* 命令档自动辨识("即装即用", 2026-11-24): 首次收到某档速度命令且
+			   该档表空→先开环拖~2s测摩擦再热交接回闭环(不停机); 位置模式的
+			   逐拍变速目标不触发 */
+			if (!(Sonar_Link_Alive && Sonar_Mode == 1)
+			    && M1_Fric_AutoID_Hook(spd_target))
+				spd_now = spd_target;   /* 跳过斜坡: 免0.6s爬坡期拖出反向误差 */
+
 			/* 0速撤PWM判定(命令层): 声呐速度命令0/停转模式, 或文本命令0;
 			   位置模式(Sonar_Mode==1)永不撤——到位靠闭环保力矩;
 			   STOP0_PWM_OFF=0时coast_new恒0, 整体退化为原闭环0速行为 */
@@ -378,6 +396,7 @@ int main(void)
 				else
 					coast_new = (uint8_t)(M1_Spd_Cmd == 0.0f);
 #endif
+				if (gear_stop) coast_new = 1;   /* 停机期强制无输出(短路滑停, 同0速撤路径) */
 				if (coast_new && !pwm_coast)
 				{
 					/* 断沿: 清斜坡与各级积分器+输出缓存, 免恢复时电压突跳 */
@@ -465,6 +484,7 @@ int main(void)
 	(void)uq_out; (void)vd_out;   /* 开环直出, 无输出流水线(消未引用警告) */
 	while(1)
 	{
+		MechZero_Service();   /* zp标定请求: 停输出+静止校验+写Flash(阻塞~1s, 期间TIM2_Flag重复置位无碍) */
 		if (TIM2_Flag)
 		{
 			TIM2_Flag = 0;
@@ -592,11 +612,6 @@ int main(void)
 		if (TIM2_Flag)
 		{
 			TIM2_Flag = 0;
-
-			/* 0. 'zc'零位重校服务(2026-11-18): 置位则安全停机+校准入库(阻塞~5s);
-			   Flash测试钩子ZS_Dbg_Req(1=写测试记录/2=擦页)一并服务 */
-			M1_Zero_ReCal_Service();
-			ZeroStore_Debug_Service();
 
 			/* 1. 立即输出上周期结果(Vd/Uq均来自电流环) */
 			SetPhaseVoltage(vd_out, uq_out, angle_out);
