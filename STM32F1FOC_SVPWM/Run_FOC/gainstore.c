@@ -1,7 +1,8 @@
 /**
  * @file    gainstore.c
  * @brief   速度环增益(Kp/Ki/FF)+电零位Flash存储实现(2026-11-27), 设计要点见gainstore.h
- *          含'gt'自动整定服务: 用户手调规程程序化(Kp=Ki=0起步→Kp扫5圈不停→Ki连续活调)
+ *          含'gt'自动整定服务: 用户手调规程程序化(Kp=Ki=0起步→Kp扫5圈不停→Ki连续活调
+ *          →阶段3阶跃体检精调: 10→15→10rpm阶跃测超调/稳态误差, 保守修调Ki+Kp边际试探)
  *
  * 擦写时机铁律(为什么GainStore_Write只在服务里调): 同mechzero——页擦除典型
  * 20~40ms取指总线停摆, PWM冻结在最后CCR。所以服务先短路制动(CCR=0, 冻结在
@@ -18,6 +19,7 @@
 #include "TIM.h"        /* TIM2_Flag: gt试跑循环节拍(同fi拖动消费方式) */
 #include "Delay.h"      /* delay_ms(小写!纯软件空转, 不动SysTick计数模式) */
 #include "Serial.h"
+#include "Protocol.h"   /* SendDataPacket: 阶段3体检期CSV波形(内部300分频自成12.5Hz, VOFA看阶跃跟随) */
 #include <stdio.h>
 #include <math.h>
 
@@ -278,8 +280,12 @@ void GainStore_Service(void)
    退绕把平衡点锁死在目标上方, 台架5rpm实测锁16rpm), 二修期间整定的数据作废。
    末尾GainStore_Write连阶段0新校的零位(度)一起入库, 下次开机直读免编译。
    Kp失败恢复入口前PI值不入库; Ki失败同样恢复但打印找到的Kp供手调。
-   期限: 整段阻塞~3-7min(Kp每败档~5s快败/过档~40-90s(10rpm下爬坡6.3s+5圈30s起)
-   +Ki约8档×~9s), zp同款"ISR置标志+主循环消费", 试跑循环节拍=TIM2_Flag(与fi/主环同源)。 */
+   阶段3 阶跃体检+精调(2026-11-30, 用户四判据程序化, 详见阶段3代码块头注):
+   Ki档成功后旋着交棒, 10→15→10rpm阶跃测上升/超调/下冲/稳态均值/摆动频率,
+   保守精调Ki+Kp×1.35边际试探, 摆动指标只打印绝不动增益(黏滑幅值混淆史)。
+   期限: 整段阻塞~3-9min(Kp每败档~5s快败/过档~40-90s(10rpm下爬坡6.3s+5圈30s起)
+   +Ki约8档×~9s+阶段3体检2~5周期×11s), zp同款"ISR置标志+主循环消费",
+   试跑循环节拍=TIM2_Flag(与fi/主环同源)。 */
 #define GT_SPD_RPM        10.0f    /* 整定目标=工作转速(11-28 5->10rpm): 破摩Kp门槛=(静摩-FF)/此值,
                                       err翻倍→门槛减半, 起点/起步窗/钳位点评注联动改 */
 #define GT_ZERO_UQ        5.0f     /* 阶段0对齐电压V(11-28五修回5V): 四修8V台架翻车——母线实为22V而
@@ -515,7 +521,392 @@ static uint8_t gt_ki_sweep(float *p_ki)
 	return 0;
 }
 
-/* gt主循环服务: 消费M1_Gain_Tune_Req, 阻塞~3-8min, 末尾入库+恢复态 */
+/* ============ 阶段3: 阶跃体检+精调(2026-11-30) ============
+   用户四判据的程序化落地(阶跃响应/稳态误差/极低速平滑/振荡分析):
+   - 测试一 阶跃: 10→15→10rpm阶跃, kHz级采样测上升时间/峰值超调/调节时间;
+   - 测试二 稳态误差: 下阶跃后2s稳态窗~6000原始样本均值(标准误~0.01rpm,
+     量化免疫)——判Ki是否欠;
+   - 测试三 极低速: 本系统工作点10rpm本就在黏滑区, 等价物=停滞判据+
+     摆动指标(只打印不设门);
+   - 测试四 振荡: 板上不做FFT(RAM/CPU不划算), 迟滞过零计数→频率估计+
+     峰峰, 12.5Hz CSV可离线FFT(只打印+分类提示)。
+   一个体检周期11s: WASH洗牌3s(活换增益后换挡暂态冲刷)→UP上阶跃4s(测
+   上升/峰值超调; !!从未进带=NORAISE中止, 防"阶跃没被执行也假PASS"——
+   系统卡在10rpm无视阶跃时四门全绿)→DNT下暂态2s(测下冲=integ退绕深度)
+   →DNS稳态2s(均值/峰峰/摆动频率)。
+   噪声对策: 极值/进带/过零用4拍boxcar平滑(白噪σ减半, 对2-3Hz摆锤无
+   衰减), 比门前再扣噪声折扣GT_VFY_N_SLACK——4s窗极值高估~3.5σ≈1~3rpm,
+   与3rpm门同量级, 不扣则首轮假FAIL空转三轮; 均值用原始值(噪声免疫)。
+   保守精调(用户定案): 只在无歧义信号上动Ki——OS超门=windup型降Ki
+   (但mE<-0.5=欠速主导升Ki, both-fail按符号选向), 仅均值超门=按符号
+   升降; !!摆动绝不动增益(黏滑史实: 5rpm下10样本极差恒10~22rpm, 幅值
+   门必误判, "极差≤5"门全档被拒已删)。变差判据=J归一化max+0.3裕度
+   (假变好只多花一轮有界, 假变差错杀好值, 阈值取宽偏不回退)。
+   Kp边际试探: 精调PASS后Kp×1.35一轮(阶段1Kp=破摩门槛×1.2接近最小
+   可用无裕量, 防"过5圈后停滞"史实); 采纳判据=PASS且wob_p2p相对差
+   ≤+2rpm——同装配秒级间隔两配置之差, 黏滑混淆抵消(绝对值有混淆,
+   相对差没有)。
+   停滞/未起/超时/故障统一ABORT: 回退最后好值, 外层照常入库(阶段0~2
+   值仍可信)。!!入口严禁gt_arm/清积分: 交棒integ正处于10rpm平衡点,
+   清了首周期测的是积分重建暂态全废; Ki/Kp一律活换(阶段2姿势), 收尾
+   清积分属外层入库路径的gt_arm。打印只在周期边界(≥3s间隔), tick循环
+   内禁打印(Serial_SendBuf背靠背忙等~9ms冻结控制拍)。 */
+#define GT_VFY_STEP_RPM    5.0f    /* 阶跃幅度(10→15→10): 15>黏滑区(~4rpm)保真, err5<积分钳位25全程参与 */
+#define GT_VFY_WASH_S      3.0f    /* 每周期洗牌窗: 活换Ki/Kp后换挡暂态冲刷(integ不清, 平衡点由摩擦定不变) */
+#define GT_VFY_UP_S        4.0f    /* 上阶跃窗: 暂态+稳态(含2-3Hz摆锤两个周期; Ki偏低残差也在此窗暴露) */
+#define GT_VFY_DN_S        4.0f    /* 下阶跃窗: 前2s暂态(下冲OS_dn)+后2s稳态(均值/摆动) */
+#define GT_VFY_MEAN_LIM    2.0f    /* 稳态均值门rpm: ~6000原始样本标准误~0.01rpm噪声免疫, 黏滑偏置是真物理 */
+#define GT_VFY_OSUP_LIM    3.0f    /* 上超调门(平滑+扣噪后等效真值2.5): 与OSDN分列, 台架判读后可单放宽 */
+#define GT_VFY_OSDN_LIM    3.0f    /* 下冲门: 本质=integ退绕深度, Kp=阶段1最小可用时结构性偏深, 恒4~6则放宽5~6 */
+#define GT_VFY_N_SLACK     0.5f    /* 噪声折扣: 4拍boxcar后4s窗极值残余高估~0.5rpm, 比门前扣除 */
+#define GT_VFY_BAND_RPM    2.0f    /* 进带带宽(15±2): >2×平滑噪声rms, 10rpm侧不会假触发首进带 */
+#define GT_VFY_SMOOTH_N    4       /* boxcar拍数(~1.35ms@2.96kHz): 白噪σ减半, 对2-3Hz摆锤无衰减 */
+#define GT_VFY_XHYST_RPM   1.2f    /* 摆动过零迟滞: >LPF后噪声rms上沿(指标只打印不进门, 取宽) */
+#define GT_VFY_J_SLACK     0.3f    /* 变差判据裕度: J归一化max, 吸收残余噪声+黏滑秒级波动, 偏宽防误回退好值 */
+#define GT_VFY_REFINE_MAX  3       /* 精调轮上限(每轮=洗牌3s+体检11s, 最坏+40s) */
+#define GT_VFY_TMO_S       120.0f  /* 阶段3总超时(实际最多5周期+预测拍≈56s, 防状态机挂死永阻塞主循环) */
+#define GT_KI_UP_MULT      1.3f    /* 精调升Ki: 欠速型(mE<0) */
+#define GT_KI_DN_MULT      0.7f    /* 精调降Ki: windup型(OS超门/mE≥0) */
+#define GT_KP_PROBE_MULT   1.35f   /* Kp边际试探倍率(=阶段1阶梯比, 一档边际) */
+#define GT_PROBE_WOB_SLACK 2.0f    /* 试探wob_p2p容许增量: 相对差判据(黏滑混淆抵消)+噪声余量 */
+#define GT_VFY_CSV         1       /* 1=体检期发CSV波形(12.5Hz, VOFA看阶跃跟随=测试一), 0=只打#行 */
+
+/* 体检指标(全流式O(1)计算, 无样本缓冲) */
+struct GT_Vfy {
+	float mean_err;    /* 稳态窗误差均值rpm(原始值, 噪声免疫) */
+	float os_up;       /* 上阶跃峰值超调rpm(平滑峰-15-噪声折扣, ≥0) */
+	float os_dn;       /* 下阶跃下冲rpm(10-平滑谷-折扣, ≥0; 本质=integ退绕深度) */
+	float rise_s;      /* 上升时间: 首次进15±band(仅打印) */
+	float settle_s;    /* 调节时间: 最后离开band时刻(仅打印) */
+	float wob_p2p;     /* 稳态窗平滑峰峰rpm(只打印, 黏滑混淆不进门) */
+	float wob_freq;    /* 摆动频率Hz=方向反转数/(2×窗)(只打印) */
+	uint8_t rise_ok;   /* 上窗进过band(0=阶跃没被执行) */
+	uint8_t stall;     /* 停滞ABORT */
+	uint8_t tmo;       /* 阶段3总超时ABORT */
+	uint8_t fault;     /* DRV故障/摩擦包中途被开ABORT */
+};
+
+#define GT_VFY_PASS   0   /* 三门全过 */
+#define GT_VFY_FAIL   1   /* 指标超门(可精调) */
+#define GT_VFY_ABORT  2   /* 停滞/未起/超时/故障: 中止精调回退好值, 外层照常入库 */
+
+static char gt_vline[128];   /* 阶段3打印行缓冲: static(TXE中断从调用方缓冲异步发送,
+                               跨函数返回, 栈buffer会被覆写——11-17四号案同源) */
+
+/* 等上一行TXE发完再复用gt_vline(Serial_SendBuf从调用方缓冲异步发, 背靠背打印须先排空) */
+static void gt_tx_wait(void)
+{
+	while (USART1->CR1 & USART_CR1_TXEIE) ;
+}
+
+/* 归一化品质标量J=max(|mE|/门, OSu/门, OSd/门): J≤1即PASS, 跨轮可比(变差判据用) */
+static float gt_vfy_J(const struct GT_Vfy *v)
+{
+	float j = 0.0f, t;
+	if (!v) return 1e9f;
+	t = fabsf(v->mean_err) / GT_VFY_MEAN_LIM; if (t > j) j = t;
+	t = v->os_up / GT_VFY_OSUP_LIM;           if (t > j) j = t;
+	t = v->os_dn / GT_VFY_OSDN_LIM;           if (t > j) j = t;
+	return j;
+}
+
+/* 体检行标签: ABORT按flag分类(STALL/TMO/FAULT/NORAISE), FAIL按超门项分类 */
+static const char *gt_vfy_tag(uint8_t st, const struct GT_Vfy *v)
+{
+	uint8_t mean_bad, os_bad;
+	if (st == GT_VFY_PASS) return "PASS";
+	if (v->stall) return "STALL";
+	if (v->tmo)   return "TMO";
+	if (v->fault) return "FAULT";
+	if (st == GT_VFY_ABORT) return "NORAISE";   /* 无其余flag的ABORT=上窗从未进带 */
+	mean_bad = (uint8_t)(fabsf(v->mean_err) > GT_VFY_MEAN_LIM);
+	os_bad   = (uint8_t)(v->os_up > GT_VFY_OSUP_LIM || v->os_dn > GT_VFY_OSDN_LIM);
+	if (mean_bad && os_bad) return "FAIL(mE+OS)";
+	if (mean_bad)           return "FAIL(mE)";
+	if (os_bad)             return "FAIL(OS)";
+	return "FAIL";
+}
+
+/* 体检结果行: "# gt: vfy_n Ki=.. mE=.. OSu=.. OSd=.. rt=.. st=.. p2p=.. w=..Hz <tag>" */
+static void gt_vfy_print(int cyc, float ki, const struct GT_Vfy *v, const char *tag)
+{
+	int len;
+	gt_tx_wait();
+	len = sprintf(gt_vline, "# gt: vfy%d Ki=%.4f mE=%+.1f OSu=%.1f OSd=%.1f rt=%.1f st=%.1f p2p=%.1f w=%.1fHz %s\n",
+	              cyc, (double)ki, (double)v->mean_err, (double)v->os_up, (double)v->os_dn,
+	              (double)v->rise_s, (double)v->settle_s, (double)v->wob_p2p,
+	              (double)v->wob_freq, tag);
+	Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+}
+
+/* 一个完整体检周期(洗牌3s+上4s+下4s=11s): 唯一等待点gt_tick, 每拍流式更新指标。
+   相位: WASH(10rpm洗牌)→UP(阶跃15: 上升/峰值)→DNT(阶跃10: 下冲谷)→DNS(10稳态:
+   均值/峰峰/摆动频率)。返回PASS/FAIL/ABORT; ABORT时out为部分窗数据, tag自证。
+   !!极值各用各的窗口种子(DNT的trough与DNS的wmin是两个变量, DNT结束即冻结,
+   DNS续写会把OS_dn撑成全周期极差); !!先gt_tick再读M1_Spd_rpm(它在本拍
+   M1_SpdLoop内才刷新, 读反拿到上拍旧值一拍)。 */
+static uint8_t gt_vfy_cycle(struct GT_Vfy *out)
+{
+	float sm_buf[GT_VFY_SMOOTH_N];      /* boxcar环形缓冲(极值/进带/过零用) */
+	float sm_sum = 0.0f, sm_rpm;
+	float t_ph = 0.0f, stall_t = 0.0f, dt, t_dns = 0.0f;
+	float peak = 0.0f, trough = 0.0f, wmin = 0.0f, wmax = 0.0f;
+	float tgt_up = GT_SPD_RPM + GT_VFY_STEP_RPM;
+	float rise_s = 0.0f, settle_s = 0.0f, esum = 0.0f;
+	int en = 0, xcount = 0, xstate = 0;
+	uint8_t sm_cnt = 0, sm_i = 0, ph = 0, entered = 0;   /* ph: 0=WASH 1=UP 2=DNT 3=DNS */
+
+	out->mean_err = out->os_up = out->os_dn = 0.0f;
+	out->rise_s = out->settle_s = out->wob_p2p = out->wob_freq = 0.0f;
+	out->rise_ok = out->stall = out->tmo = out->fault = 0;
+
+	gt_ramped = GT_SPD_RPM;             /* 洗牌相位=交棒转速(10rpm) */
+
+	while (1)
+	{
+		if (!gt_tick(&dt)) continue;
+		t_ph += dt;
+
+		/* 4拍boxcar平滑(先推进窗口再取均值; 未满4拍用部分均值, 仅前3拍) */
+		if (sm_cnt < GT_VFY_SMOOTH_N) sm_cnt++;
+		else                          sm_sum -= sm_buf[sm_i];
+		sm_buf[sm_i] = M1_Spd_rpm;
+		sm_sum += M1_Spd_rpm;
+		if (++sm_i >= GT_VFY_SMOOTH_N) sm_i = 0;
+		sm_rpm = sm_sum / (float)sm_cnt;
+
+#if GT_VFY_CSV
+		SendDataPacket();               /* CSV波形: 内部300分频自成12.5Hz节拍 */
+#endif
+
+		/* 停滞(kick锁死判据同款): 工作点上|rpm|<1只可能是真停 */
+		if (fabsf(M1_Spd_rpm) < GT_STALL_RPM) stall_t += dt;
+		else                                   stall_t = 0.0f;
+		if (stall_t >= GT_STALL_S) { out->stall = 1; break; }
+
+		if (gt_t >= GT_VFY_TMO_S)       { out->tmo = 1;   break; }   /* 阶段3总超时 */
+		if (M1_DRV_Fault || M1_Fric_En) { out->fault = 1; break; }   /* kick会替Kp破摩, 体检数据作废 */
+
+		if (ph == 0)       /* ---- WASH: 洗牌(换挡暂态冲刷) ---- */
+		{
+			if (t_ph >= GT_VFY_WASH_S)
+			{
+				ph = 1; t_ph = 0.0f;
+				entered = 0; peak = -1000.0f; rise_s = settle_s = 0.0f;
+				gt_ramped = tgt_up;        /* !!上阶跃指令(瞬时跳变, 不斜坡) */
+			}
+		}
+		else if (ph == 1) /* ---- UP: 上升/峰值超调/最后离带 ---- */
+		{
+			if (!entered && fabsf(sm_rpm - tgt_up) <= GT_VFY_BAND_RPM)
+			{ entered = 1; rise_s = t_ph; }
+			if (sm_rpm > peak) peak = sm_rpm;
+			if (entered && fabsf(sm_rpm - tgt_up) > GT_VFY_BAND_RPM) settle_s = t_ph;
+			if (t_ph >= GT_VFY_UP_S)
+			{
+				if (!entered)
+				{   /* 阶跃没被执行: 指标无意义中止(防卡在10rpm也假PASS) */
+					out->rise_ok = 0;
+					return GT_VFY_ABORT;
+				}
+				out->rise_ok = 1;
+				out->os_up = peak - tgt_up - GT_VFY_N_SLACK;
+				if (out->os_up < 0.0f) out->os_up = 0.0f;
+				ph = 2; t_ph = 0.0f; trough = 1000.0f;
+				gt_ramped = GT_SPD_RPM;    /* !!下阶跃指令 */
+			}
+		}
+		else if (ph == 2) /* ---- DNT: 下冲谷值(窗口末冻结, DNS不续写) ---- */
+		{
+			if (sm_rpm < trough) trough = sm_rpm;
+			if (t_ph >= GT_VFY_DN_S * 0.5f)
+			{
+				out->os_dn = GT_SPD_RPM - trough - GT_VFY_N_SLACK;
+				if (out->os_dn < 0.0f) out->os_dn = 0.0f;
+				ph = 3; t_ph = 0.0f; t_dns = 0.0f;
+				wmin = 1000.0f; wmax = -1000.0f;
+				xstate = 0; xcount = 0; esum = 0.0f; en = 0;
+			}
+		}
+		else               /* ---- DNS: 稳态均值/峰峰/摆动频率 ---- */
+		{
+			esum += M1_Spd_rpm - GT_SPD_RPM;    /* 均值用原始值(标准误~0.01rpm) */
+			en++;
+			t_dns += dt;
+			if (sm_rpm < wmin) wmin = sm_rpm;
+			if (sm_rpm > wmax) wmax = sm_rpm;
+			/* 迟滞过零计方向反转(一摆动周期=2反转), 初态只锁存不计数 */
+			if (xstate == 0)
+			{
+				if (sm_rpm > GT_SPD_RPM + GT_VFY_XHYST_RPM)      xstate = 1;
+				else if (sm_rpm < GT_SPD_RPM - GT_VFY_XHYST_RPM) xstate = -1;
+			}
+			else if (xstate == -1 && sm_rpm > GT_SPD_RPM + GT_VFY_XHYST_RPM)
+			{ xstate = 1; xcount++; }
+			else if (xstate == 1 && sm_rpm < GT_SPD_RPM - GT_VFY_XHYST_RPM)
+			{ xstate = -1; xcount++; }
+
+			if (t_ph >= GT_VFY_DN_S * 0.5f)
+			{
+				out->mean_err = esum / (float)en;
+				out->wob_p2p  = wmax - wmin;
+				out->wob_freq = (xcount >= 2 && t_dns > 0.1f)
+				              ? (float)xcount / (2.0f * t_dns) : 0.0f;
+				out->rise_s = rise_s; out->settle_s = settle_s;
+				if (fabsf(out->mean_err) <= GT_VFY_MEAN_LIM
+				    && out->os_up <= GT_VFY_OSUP_LIM
+				    && out->os_dn <= GT_VFY_OSDN_LIM)
+					return GT_VFY_PASS;
+				return GT_VFY_FAIL;
+			}
+		}
+	}
+	/* ABORT公共出口(停滞/超时/故障): 填已测部分窗, tag按flags分类 */
+	out->rise_s = rise_s; out->settle_s = settle_s;
+	return GT_VFY_ABORT;
+}
+
+/* 阶段3主体: 体检→保守精调(≤3轮)→Kp边际试探; 就地更新p_kp/p_ki所指值供
+   外层入库/gt_arm。入口电机正10rpm旋着(阶段2交棒)——!!严禁gt_arm/清积分。 */
+static void gt_phase3(float *p_kp, float *p_ki)
+{
+	struct GT_Vfy v;
+	float kp = *p_kp, ki = *p_ki;
+	float ki_prev, ki_next, ki_best, J_prev = 0.0f, J_best = 0.0f, J = 0.0f;
+	float p2p_base = 0.0f, kp_p, tick_us;
+	int r, n_cyc = 0, len;
+	uint8_t st, os_bad, up;
+
+	/* 实测控制节拍(50拍≈17ms, 闭环10rpm无扰动): 头部行打印——量化两说
+	   (窗7.8ms→1.9rpm/LSB vs 节拍338µs→5.4rpm/LSB)台架一锤定音 */
+	{
+		float dts = 0.0f;
+		int i = 0;
+		while (i < 50)
+		{
+			float d;
+			if (gt_tick(&d)) { dts += d; i++; }
+		}
+		tick_us = dts / 50.0f * 1e6f;
+	}
+	gt_t = 0.0f;                     /* 阶段3总超时基准 */
+
+	gt_tx_wait();
+	len = sprintf(gt_vline, "# gt: p3 step=+/-%.0frpm gates mE<=%.1f OSu<=%.1f OSd<=%.1f tick=%.0fus (%.0fs/cyc)\n",
+	              (double)GT_VFY_STEP_RPM, (double)GT_VFY_MEAN_LIM, (double)GT_VFY_OSUP_LIM,
+	              (double)GT_VFY_OSDN_LIM, (double)tick_us,
+	              (double)(GT_VFY_WASH_S + GT_VFY_UP_S + GT_VFY_DN_S));
+	Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+
+	/* 周期1: 体检阶段2交棒值 */
+	st = gt_vfy_cycle(&v); n_cyc++;
+	ki_prev = ki_best = ki;
+	J_prev = J_best = gt_vfy_J(&v);
+	gt_vfy_print(n_cyc, ki, &v, gt_vfy_tag(st, &v));
+
+	/* 保守精调: 只在无歧义信号上动Ki(超调/稳态均值), 摆动只打印绝不动增益 */
+	for (r = 1; r <= GT_VFY_REFINE_MAX && st == GT_VFY_FAIL; r++)
+	{
+		os_bad = (uint8_t)(v.os_up > GT_VFY_OSUP_LIM || v.os_dn > GT_VFY_OSDN_LIM);
+		/* 选向: OS超门=windup型降Ki, 但mE<-0.5=欠速主导(升Ki);
+		   仅mE超门=按符号(欠速升/超速降) */
+		if (os_bad) up = (uint8_t)(v.mean_err < -0.5f);
+		else        up = (uint8_t)(v.mean_err < 0.0f);
+		ki_next = up ? ki * GT_KI_UP_MULT : ki * GT_KI_DN_MULT;
+		if ((up && ki_next > GT_KI_MAX) || (!up && ki_next < GT_KI_MIN))
+		{
+			gt_tx_wait();
+			len = sprintf(gt_vline, "# gt: tune stop: Ki=%.4f at %s limit\n",
+			              (double)ki, up ? "UPPER" : "LOWER");
+			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+			break;
+		}
+		if (fabsf(ki_next - ki) < 1e-6f) break;   /* 钳位无进展, 静默收口 */
+
+		gt_tx_wait();
+		len = sprintf(gt_vline, "# gt: tune r=%d mE=%+.1f -> Ki %.4f->%.4f (%s, J=%.2f)\n",
+		              r, (double)v.mean_err, (double)ki, (double)ki_next,
+		              up ? "up" : "dn", (double)gt_vfy_J(&v));
+		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+
+		M1_SPD_PI.Ki = ki_next;       /* 活换不清积分(阶段2姿势) */
+		ki_prev = ki; ki = ki_next;
+
+		st = gt_vfy_cycle(&v); n_cyc++;
+		J = gt_vfy_J(&v);
+		gt_vfy_print(n_cyc, ki, &v, gt_vfy_tag(st, &v));
+		if (st == GT_VFY_ABORT) break;
+		if (J > J_prev + GT_VFY_J_SLACK)
+		{   /* 变差: 回退上一轮(裕度偏宽防误杀好值, 假变好只多花一轮有界) */
+			ki = ki_prev; M1_SPD_PI.Ki = ki_prev;
+			gt_tx_wait();
+			len = sprintf(gt_vline, "# gt: worse J=%.2f>%.2f+%.1f -> keep Ki=%.4f\n",
+			              (double)J, (double)J_prev, (double)GT_VFY_J_SLACK, (double)ki);
+			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+			break;
+		}
+		J_prev = J;
+		if (J < J_best) { J_best = J; ki_best = ki; }
+	}
+
+	/* 收口: 装历史最优(未全PASS也装best; ABORT同样回退best走外层入库) */
+	if (ki != ki_best)
+	{
+		ki = ki_best; M1_SPD_PI.Ki = ki_best;
+		gt_tx_wait();
+		len = sprintf(gt_vline, "# gt: keep-best Ki=%.4f J=%.2f\n",
+		              (double)ki, (double)J_best);
+		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+	}
+
+	/* Kp边际试探: 仅精调以PASS收尾才做(基准p2p=最后PASS周期, 同装配秒级
+	   间隔的相对差, 黏滑混淆抵消——绝对值有混淆相对差没有) */
+	if (st != GT_VFY_PASS)
+	{
+		gt_tx_wait();
+		len = sprintf(gt_vline, "# gt: probe skip (refine not passed)\n");
+		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+	}
+	else if (kp * GT_KP_PROBE_MULT > GT_KP_MAX)
+	{
+		gt_tx_wait();
+		len = sprintf(gt_vline, "# gt: probe skip (Kp cap %.2f)\n", (double)GT_KP_MAX);
+		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+	}
+	else
+	{
+		kp_p = kp * GT_KP_PROBE_MULT;
+		p2p_base = v.wob_p2p;         /* 基准=最后PASS周期 */
+		M1_SPD_PI.Kp = kp_p;          /* 活换 */
+		st = gt_vfy_cycle(&v); n_cyc++;
+		gt_vfy_print(n_cyc, ki, &v, gt_vfy_tag(st, &v));
+		if (st == GT_VFY_PASS && v.wob_p2p <= p2p_base + GT_PROBE_WOB_SLACK)
+		{
+			kp = kp_p;                /* 采纳: 摩擦裕量(防"过5圈后停滞"史实) */
+			gt_tx_wait();
+			len = sprintf(gt_vline, "# gt: probe Kp=%.4f p2p=%.1f(%+.1f) ADOPT\n",
+			              (double)kp, (double)v.wob_p2p, (double)(v.wob_p2p - p2p_base));
+			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+		}
+		else
+		{
+			M1_SPD_PI.Kp = kp;        /* 回退: 测速滞后摆锤(2-3Hz)或体检变差 */
+			gt_tx_wait();
+			len = sprintf(gt_vline, "# gt: probe Kp=%.4f p2p=%.1f(%+.1f) REJECT (keep %.4f)\n",
+			              (double)kp_p, (double)v.wob_p2p, (double)(v.wob_p2p - p2p_base), (double)kp);
+			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+		}
+	}
+
+	*p_kp = kp;
+	*p_ki = ki;
+	gt_tx_wait();
+	len = sprintf(gt_vline, "# gt: p3 done Kp=%.4f Ki=%.4f (%d cyc, %.0fs)\n",
+	              (double)kp, (double)ki, n_cyc, (double)gt_t);
+	Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+}
+
+/* gt主循环服务: 消费M1_Gain_Tune_Req, 阻塞~3-9min, 末尾入库+恢复态 */
 void GainTune_Service(void)
 {
 	static char line[160];
@@ -583,6 +974,10 @@ void GainTune_Service(void)
 
 	/* ---- 阶段2: Ki 连续活调(旋着交棒, 不停机) ---- */
 	ok_ki = gt_ki_sweep(&ki);
+	/* ---- 阶段3: 阶跃体检+保守精调+Kp边际试探(旋着交棒, 2026-11-30) ----
+	   就地更新kp/ki; 失败/中止内部已回退好值, 照常走下方入库路径 */
+	if (ok_ki)
+		gt_phase3(&kp, &ki);
 	gt_brake(GS_BRAKE_MS + 100);       /* 无论成败: 制动到静止(入库前置) */
 	M1_Spd_rpm = 0.0f;
 

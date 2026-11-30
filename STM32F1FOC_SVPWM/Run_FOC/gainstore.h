@@ -19,8 +19,10 @@
  * main.c的M1_SPD_KP/KI只是开机种子, gs存的是PI活值!!):
  *   'gt\n' = 重装一条龙: 电零位三点校准(电机步进~4s)→Kp=Ki=0起步→Kp阶梯
  *            扫到5圈不停→Ki连续活调(不停机换Ki: 洗8s+采10样本80ms节拍)
- *            ≈5个≥目标→零位+Kp/Ki/FF全部自动入库, 开机直读Flash(代码默认
- *            被掩盖, 不改代码不重烧); 散布只打印不设门(用户规程无此判据);
+ *            ≈5个≥目标→阶段3阶跃体检精调(10→15→10rpm测超调/稳态误差,
+ *            保守修调Ki+Kp×1.35边际试探, 摆动只打印不动增益)→零位+Kp/Ki/FF
+ *            全部自动入库, 开机直读Flash(代码默认被掩盖, 不改代码不重烧);
+ *            散布只打印不设门(用户规程无此判据);
  *   'gs\n' = 当前RAM值(Kp/Ki/FF+电零位)手动入库; 'gc\n'清记录回退代码默认;
  *   'gv\n' = RAM/Flash对照(只打印, 不动电机不碰Flash)。
  * 断电安全: 擦/写中途掉电最坏=记录残缺→下次CRC不过→回退代码默认, 不带伤运行。
@@ -67,7 +69,7 @@ extern volatile uint8_t M1_Gain_Tune_Req;/* 'gt'置1: USART1 ISR置, GainTune_Se
 
 void    GainStore_Init(void);     /* 上电读Flash一次, 有效则覆盖main.c增益+零位默认+打印状态行(须在FOC_Init前) */
 void    GainStore_Service(void);  /* MODE3主循环每周期调用(gs/gc/gv), 无请求零开销 */
-void    GainTune_Service(void);   /* MODE3主循环每周期调用(gt), 无请求零开销; 阻塞~3-8min */
+void    GainTune_Service(void);   /* MODE3主循环每周期调用(gt), 无请求零开销; 阻塞~3-9min */
 uint8_t GainStore_Read(struct GS_Rec *out);                            /* 1=记录全项校验通过 */
 uint8_t GainStore_Write(float kp, float ki, float ff, float zero_elc); /* 1=擦+写+读回验证通过 */
 

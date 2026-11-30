@@ -12,3 +12,6 @@ STM32F1_开环电调/CangyuShip_Freertos_20260707/
 *.dep
 JLinkLog.txt
 JLinkSettings.ini
+
+# 命令行编译日志(UV4 -o产物, 可重编译再生)
+build_*.log

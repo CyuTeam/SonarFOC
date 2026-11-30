@@ -448,11 +448,13 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				else if (sub == 't')
 				{
 					/* gt: 自动整定(2026-11-27, 手调规程程序化): Kp=Ki=0起步→Kp阶梯
-					   扫到5圈不停→Ki阶梯扫到10样本≈5个≥目标→自动入库(含电零位)。
-					   只置标志——整段阻塞~3-8min必须主循环上下文做, GainTune_Service
-					   (MODE3主循环)消费; 期间电机反复正转+制动, 勿中途断电 */
+					   扫到5圈不停→Ki阶梯扫到10样本≈5个≥目标→阶段3阶跃体检精调
+					   (2026-11-30: 10→15→10rpm测超调/稳态误差, 保守修调Ki+
+					   Kp×1.35边际试探)→自动入库(含电零位)。只置标志——整段阻塞
+					   ~3-9min必须主循环上下文做, GainTune_Service(MODE3主循环)消费;
+					   期间电机反复正转+制动, 勿中途断电 */
 					M1_Gain_Tune_Req = 1;
-					Serial_SendString((char *)"# gt: queued, sweep Kp(5turns) then Ki(10 samples), ~3-8min\n");
+					Serial_SendString((char *)"# gt: queued, Kp(5turns)+Ki(10 samples)+step-verify, ~3-9min\n");
 				}
 				else
 				{
