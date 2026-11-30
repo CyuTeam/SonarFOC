@@ -41,7 +41,9 @@ struct PI_S{
 	float i_err_lim;     /* 积分误差钳位(0=不钳, 电流环留0); 速度环设±25rpm:
 	                        11-16实测窜动过冲err到-100rpm把积分灌成-0.23A→命令翻正成
 	                        刹车→复冻→kick反复踹的恶性环; 钳位后P全权拦暂态, 窜完命令
-	                        回FF位=滚动摩擦, 电机不停 */
+	                        回FF位=滚动摩擦, 电机不停;
+	                        !!11-27试过"条件积分冻结"(超带整步不进不出)已回退: 超速侧
+	                        不退绕会把平衡点锁死在目标上方(台架5rpm锁16rpm), 见DFOC.c */
 };
 
 extern struct Motor_ M1;                        /* M1实例(定义在DFOC.c) */
@@ -85,7 +87,8 @@ float M1_SpdLoop(float spd_ref_rpm);            /* 速度闭环一步, 返回Iq�
 void SpeedLoop_Init(void);                      /* 按main.c参数设定速度环PI(输出限幅=Iq限幅) */
 void M1_Fric_ID_Service(void);                  /* 开环摩擦自辨识: 4档(5/10/15/20rpm)×双向拖动测摩擦写RAM表(阻塞~15s) */
 uint8_t M1_Fric_AutoID_Hook(float spd_target);  /* 命令档自动辨识: 表空档首次命令→单点拖测~2s→热交接闭环(1=刚做过, 主循环跳斜坡) */
-void Check_Sensor(void);
+void Check_Sensor(void);                        /* 三点对齐校准(默认5V对齐电压) */
+void Check_Sensor_Uq(float uq_align);           /* 同上, 对齐电压可配(gt重装用8V强拖, 2026-11-28) */
 void FOC_Init(float power);
 float M1_electricAngle(void);
 

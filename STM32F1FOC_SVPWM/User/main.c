@@ -11,6 +11,7 @@
 #include "Protocol.h"
 #include "Serial.h"
 #include "mechzero.h"   /* 探头机械朝向零位: 上电Flash直读+主循环zp标定服务 */
+#include "gainstore.h"  /* 速度环增益Flash直读: 上电覆盖main.c默认+gs/gc/gv入库服务(2026-11-27) */
 
 #define    PI    3.14159265359f
 extern uint16_t M1_count;   /* AS5600原始count(位置模式用) */
@@ -22,7 +23,7 @@ float M1_LS = 0.0021f;             /* 相电感H(同轮拟合2.10mH, 区间1.7~2
 float M1_CUR_BW = 800.0f;          /* 电流环带宽rad/s */
 
 /* 速度环参数(现场整定), 铁律: Ki≤Kp/(2·Tf) */
-float M1_SPD_KP = 0.03f;          
+float M1_SPD_KP = 0.0f;          
 float M1_SPD_KI = 0.0f; 
 float M1_SPD_TF = 0.008f;           /* 测速LPF时间常数s(链v2: 窗7.8ms+Tf8ms, 总滞后25→14ms) */
 float M1_SPD_FF = 0.13f;          /* 0.13=实测运行摩擦带上沿, 盖Stribeck肩部; 0.11时低速肩欠喂复冻 */
@@ -34,7 +35,7 @@ float M1_POS_RPMLIM = 30.0f;   /* 位置环输出限幅rpm */
    (ests三点互差<10°=校准可信, 离散大=重上电再校)→本值填抄到的X.X→再烧即定案。
    要更准可填X.X+13(同侧逼近死区残留, MODE5 e0验: 直接填≈77, +13≈90)。
    !!重装若动过磁铁/编码器, 此值作废重标(重装后若V10飞转/堵转嗡震第一嫌疑就是它)!! */
-float M1_ZERO_CONST = 350.9f;
+float M1_ZERO_CONST = 0.0f;
 
 /* ================= 测试模式选择 =================
    0 = 串口电流控制: 'B'+电流(A)+'\n' 设定目标Iq, 如 "B0.3\n" (负值 "B-0.3\n")
@@ -84,8 +85,8 @@ static uint8_t  cap_ts_primed = 0;
 
 #if TEST_MODE == 4
 /* ---- 开环电压旋转参数 ---- */
-#define OL_VOLTS   2.0f    /* 电压矢量幅值V(Check_Sensor校准5V已证能拖新电机) */
-#define OL_VEL     2.5f    /* 矢量电角速度rad/s ≈8.2rpm机械@PP7(校准2rad/s已证可拖, 放快3倍看count) */
+#define OL_VOLTS   8.0f    /* 电压矢量幅值V(Check_Sensor校准5V已证能拖新电机) */
+#define OL_VEL     5.0f    /* 矢量电角速度rad/s ≈8.2rpm机械@PP7(校准2rad/s已证可拖, 放快3倍看count) */
 #endif
 
 #if TEST_MODE == 5
@@ -116,14 +117,18 @@ int main(void)
 	Serial_Init(115200);
 	Sonar_Link_Init(115200);   /* 声呐RS485链路(USART3 PB10/11+PB9方向)与调试口分线 */
 	MechZero_Init();           /* 机械朝向零位: 末页Flash直读(只读不擦); 无记录zero=0+提示zp */
+	GainStore_Init();          /* 速度环Kp/Ki/FF: 倒数第二页直读覆盖代码默认; 须在FOC_Init
+	                             (内含SpeedLoop_Init把M1_SPD_KP/KI拷进PI)之前, 否则闪存值不生效 */
 	Motor_en(); //电机使能
 #if TEST_MODE == 4
 	M1_Skip_Cal = 1;   /* 开环旋转不闭环不用零位: 跳过开机三点对齐(免上电先震两下);
 	                      代价: 零位=0, 遥测Id/Iq列投影无意义, 开环判读只看count/相电流 */
 #endif
-	FOC_Init(15.4f);   /* 母线电压V(2026-11-09电源改24V; !!万用表实测后精调!!——
+	FOC_Init(24.8f);   /* 母线电压V(2026-11-28实测22.6V, 电源已从旧低压态调高; !!万用表实测后精调!!——
 	                     错标的后果: 实际输出电压=命令×(实测/填写), 填11.6实测24即增益×2.07
-	                     →电流环等效带宽翻倍欠阻尼震荡+在环R虚瘦(5.0→8.3Ω教训的反向版) */
+	                     →电流环等效带宽翻倍欠阻尼震荡+在环R虚瘦(5.0→8.3Ω教训的反向版);
+	                     11-28教训: 旧值15.4实测22期间发gt, 8V校准命令实际≈11.4V→2A超量程
+	                     失步ests全乱——!!电源动过必须回来同步改此值!! */
 	/* 电流采样零飘基线(counts, 1000次平均): 遥测adcIA/adcIB列静息时应围绕此值 */
 	{
 		static char boot_line[64];   /* static: TXE中断发送跨本块返回, 栈buffer会被覆写 */
@@ -324,6 +329,8 @@ int main(void)
 	{
 		MechZero_Service();   /* zp标定请求: 停输出+静止校验+写Flash(阻塞~1s, 期间TIM2_Flag重复置位无碍) */
 		M1_Fric_ID_Service();   /* fi请求: 开环摩擦自辨识(阻塞~15s, 期间控制环由其内部接管, 结束制动清积分) */
+		GainStore_Service();   /* gs/gc/gv请求: 增益入库/清除/查看(阻塞~0.4s, 写前短路制动, 结束清积分) */
+		GainTune_Service();    /* gt请求: 自动整定Kp/Ki+入库(阻塞~3-8min, 期间控制环由其内部接管) */
 		if (TIM2_Flag)
 		{
 			TIM2_Flag = 0;

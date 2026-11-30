@@ -274,7 +274,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0xfc00</Size>
+                <Size>0xfb00</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -729,6 +729,16 @@
               <FileName>mechzero.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\Run_FOC\mechzero.h</FilePath>
+            </File>
+            <File>
+              <FileName>gainstore.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Run_FOC\gainstore.c</FilePath>
+            </File>
+            <File>
+              <FileName>gainstore.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Run_FOC\gainstore.h</FilePath>
             </File>
           </Files>
         </Group>

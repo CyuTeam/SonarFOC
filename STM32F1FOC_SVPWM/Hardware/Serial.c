@@ -24,6 +24,8 @@ void Serial_SendNumber(uint32_t Number, uint8_t Length);   /* 定义在本文件
 
 extern uint8_t M1_Fric_En;   /* 摩擦包总开关, 定义在DFOC.c; 文本命令'F1/F0'切换(回退对照测试, 2026-11-14) */
 extern volatile uint8_t M1_Fric_ID_Req;   /* fi开环摩擦自辨识请求, 定义在DFOC.c(2026-11-24), M1_Fric_ID_Service消费 */
+extern volatile uint8_t M1_Gain_Req;      /* 增益入库请求(gainstore.c, 2026-11-27): 'gs'=1/'gc'=2/'gv'=3, GainStore_Service消费 */
+extern volatile uint8_t M1_Gain_Tune_Req; /* 自动整定请求(gainstore.c): 'gt'置1, GainTune_Service消费(~3-8min) */
 
 /* 串口初始化: USART1, 波特率可配, PA9(TX)/PA10(RX), DMA接收 */
 void Serial_Init(uint32_t bound)
@@ -418,6 +420,44 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				   (MODE3主循环)消费; 'F0\n'纯数字帧不受本分支影响(须在前) */
 				M1_Fric_ID_Req = 1;
 				Serial_SendString((char *)"# fi: queued, ~15s sweep 5/10/15/20rpm both ways\n");
+			}
+			else if((cmd == 'g' || cmd == 'G')
+				&& (start + 1 < Usart1_Rec_Cnt)
+				&& (tail == '\n' || tail == '\r'))
+			{
+				/* gs/gc/gv: 速度环增益Flash入库/清除/查看(2026-11-27)。只置标志——
+				   gs/gc要短路制动+页擦(取指停摆20~40ms), 必须主循环上下文做,
+				   GainStore_Service(MODE3主循环)消费。gs存的是调试器实时调好的
+				   M1_SPD_PI.Kp/Ki+M1_SPD_FF活值(不是main.c的种子常数);
+				   gv只回显, 由服务打印(此处不抢发免两行) */
+				char sub = (char)(str[start+1] | 0x20);   /* ASCII小写化, 大小写不敏感 */
+				if (sub == 's')
+				{
+					M1_Gain_Req = 1;
+					Serial_SendString((char *)"# gs: queued, save live Kp/Ki/FF (~0.4s, motor brakes)\n");
+				}
+				else if (sub == 'c')
+				{
+					M1_Gain_Req = 2;
+					Serial_SendString((char *)"# gc: queued, erase record (code defaults on next boot)\n");
+				}
+				else if (sub == 'v')
+				{
+					M1_Gain_Req = 3;
+				}
+				else if (sub == 't')
+				{
+					/* gt: 自动整定(2026-11-27, 手调规程程序化): Kp=Ki=0起步→Kp阶梯
+					   扫到5圈不停→Ki阶梯扫到10样本≈5个≥目标→自动入库(含电零位)。
+					   只置标志——整段阻塞~3-8min必须主循环上下文做, GainTune_Service
+					   (MODE3主循环)消费; 期间电机反复正转+制动, 勿中途断电 */
+					M1_Gain_Tune_Req = 1;
+					Serial_SendString((char *)"# gt: queued, sweep Kp(5turns) then Ki(10 samples), ~3-8min\n");
+				}
+				else
+				{
+					Serial_SendString((char *)"Input format error\n");
+				}
 			}
 			else if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f') && (tail == '\n' || tail == '\r'))
 			{

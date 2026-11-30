@@ -70,8 +70,8 @@ void SendDataPacket(void)
 	
 	
 	
-	len = sprintf(line, "%.2f,%.2f,%u,%.1f,%.3f\n",
+	len = sprintf(line, "%.2f,%.2f,%u,%.1f,%.3f,%.3f,%.3f,%.3f\n",
 	               M1_Uq,M1_Iq_raw, M1_count,
-	              M1_Spd_rpm,M1_Spd_IqCmd);
+	              M1_Spd_rpm,M1_Spd_IqCmd,Current_Sensor1.I_a, Current_Sensor1.I_b, Current_Sensor1.I_c);
 	Serial_SendBuf((uint8_t *)line, len);
 }

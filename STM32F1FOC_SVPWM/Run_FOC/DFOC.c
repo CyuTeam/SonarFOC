@@ -37,8 +37,11 @@ float M1_Vd = 0;                        /* M1当前输出Vd(V, Id闭环输出, �
 struct PI_S M1_ID_PI = {0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f};
 struct PI_S M1_IQ_PI = {0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f};
 
-/* 台架Iq命令限幅(A): 电流采样量程±1.65A(2A/V×3.3V), 留裕量 */
-float IQ_LIMIT_BENCH = 1.2f;
+/* 台架Iq命令限幅(A): 电流采样量程±1.65A(2A/V×3.3V), 留裕量;
+   11-28 1.2->1.5: 滑环重装摩擦变大, gt顶档Kp出力已钳1.2A仍0圈带不动,
+   破摩需要更高电流命令; 实际电流仍被UQ_LIMIT_BENCH(8V)/R(5.6Ω)≈1.43A物理
+   封顶(1.5A命令在电压天花板处饱和, 电流环积分器钳在out_max有界), 采样不削顶 */
+float IQ_LIMIT_BENCH = 1.5f;
 
 /* 速度环PI: 级联在Iq环外, 输出=Iq命令(A), 增益main.c现场整定 */
 struct PI_S M1_SPD_PI = {0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f};
@@ -65,6 +68,11 @@ static float PI_Update(struct PI_S *p, float err)
 	p->primed = 1;
 	p->ts_last = ts_now;
 
+	/* 钳位累积(2026-11-27晚回退): 11-27白天试的"条件积分冻结"(|err|>带整步
+	   不进不出)有致命缺陷——超速后积分冻在高位永不退绕, P项恰好抵着它, 平衡
+	   点锁死在目标上方(gt台架实测: 目标5rpm稳转在~16rpm=冻结积分平衡点,
+	   0.036×(16-5)≈0.4A对上)。钳位版双向都能纠偏(超速时照常退绕), 抗饱和
+	   由err钳位(限积分速率)+integ钳位(限幅度)两层承担, 11-16起在役。 */
 	if (p->i_err_lim > 0.0f) err_i = constrain(err, -p->i_err_lim, p->i_err_lim);
 	p->integ += p->Ki * Ts * err_i;
 	p->integ = constrain(p->integ, -p->out_max, p->out_max);
@@ -531,7 +539,10 @@ void SpeedLoop_Init(void)
 	M1_SPD_PI.Ki = M1_SPD_KI;
 	M1_SPD_PI.out_max = IQ_LIMIT_BENCH;   /* 输出=Iq命令, 压在台架电流限幅内 */
 	M1_SPD_PI.i_err_lim = 25.0f;          /* 积分误差钳位±25rpm: 窜动过冲(err到-100)不进积分,
-	                                         防积分被灌空→命令翻正成刹车→复冻→kick反复踹 */
+	                                         防积分被灌空→命令翻正成刹车→复冻→kick反复踹;
+	                                         11-27白天试过条件积分冻结(i_err_lim改3)已回退——
+	                                         冻结在超速侧不退绕会把平衡点锁死在目标上方(台架
+	                                         5rpm实测锁在16rpm), 见PI_Update注释 */
 }
 
 /* 电机使能: DRV EN高有效上电即拉高; 脚位随板版(pwm.h M1_BOARD_V2): 改版板=PA2, 旧板=PA8 */
@@ -738,8 +749,12 @@ void cal_IdIq(float current_a, float current_b, float angle_el, float *p_id, flo
    跟步不稳错~176°(两法每boot错量各不同=拖到某位置读count的捕获法全不可靠);
    而MODE5三点对齐法两boot独立解出真零偏131°/125°互证<±6°——真零偏是电机常数,
    本法直接测它。1.2s保持+120°步进+保持期连续轮询=两轮MODE5实测跟步的组合;
-   同侧逼近死区滞后~13°残留(力矩cos13°=97%, 方向不受影响) */
-void Check_Sensor(void)
+   同侧逼近死区滞后~13°残留(力矩cos13°=97%, 方向不受影响)。
+   uq_align=对齐电压V(2026-11-28参数化): 开机校准与gt整定现均5V(≈0.9A)——
+   四修gt曾试8V强拖, 台架实测母线22V而voltage_power_supply填15.4(失配×1.43),
+   8V命令实际≈11.4V→电流≈2A超采样量程→转子失步ests全乱(-85/-6/-126),
+   五修回退5V; 带不动的真根因=物理母线偏低(用户发现并已修), 非校准电压不足 */
+void Check_Sensor_Uq(float uq_align)
 {
 	static const float a_pts[3] = { 0.0f, 2.0f * PI / 3.0f, 4.0f * PI / 3.0f };
 	float est[3];
@@ -750,7 +765,7 @@ void Check_Sensor(void)
 	M1_zero_elc_Angle = 0;    /* 标定期零偏清零: e读数=mech×PP×DIR原始值 */
 	for (i = 0; i < 3; i++)
 	{
-		SetPhaseVoltage(0, 5, a_pts[i]);
+		SetPhaseVoltage(0, uq_align, a_pts[i]);
 		CS_HOLD();
 		est[i] = M1_electricAngle() * (180.0f / PI) - (a_pts[i] * (180.0f / PI) + 90.0f);
 		while (est[i] > 180.0f)  est[i] -= 360.0f;
@@ -762,10 +777,16 @@ void Check_Sensor(void)
 	SetPhaseVoltage(0, 0, 0);
 	delay_ms(200);
 
-	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f deg\n",
+	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f deg @%.0fV\n",
 	              (double)est[0], (double)est[1], (double)est[2],
-	              (double)(M1_zero_elc_Angle * 180.0f / PI));
+	              (double)(M1_zero_elc_Angle * 180.0f / PI), (double)uq_align);
 	Serial_SendBuf((uint8_t *)zline, len);
+}
+
+/* 默认5V对齐(开机校准路径, 行为同11-16~11-27); gt重装整定走Check_Sensor_Uq(8V)强拖 */
+void Check_Sensor(void)
+{
+	Check_Sensor_Uq(5.0f);
 }
 
 /* FOC系统初始化: 电流环增益 → 速度环增益 → PWM(中心对齐) → ADC注入组 → 电流零飘 → 编码器 → 零位校准
