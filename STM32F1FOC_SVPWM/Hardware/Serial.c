@@ -406,7 +406,7 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				   取指停摆, 必须主循环上下文做; MechZero_Service(主循环)消费:
 				   CCR归零制动→静止校验→采样均值→写末页Flash */
 				M1_MechZero_Req = 1;
-				Serial_SendString((char *)"# zp: queued, hold probe still\n");
+				Serial_SendFrameISR("# zp: queued, hold probe still\n");
 			}
 			else if((cmd == 'f' || cmd == 'F')
 				&& (start + 1 < Usart1_Rec_Cnt)
@@ -419,7 +419,7 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				   制动。只置标志——整段阻塞必须主循环上下文做, M1_Fric_ID_Service
 				   (MODE3主循环)消费; 'F0\n'纯数字帧不受本分支影响(须在前) */
 				M1_Fric_ID_Req = 1;
-				Serial_SendString((char *)"# fi: queued, ~15s sweep 5/10/15/20rpm both ways\n");
+				Serial_SendFrameISR("# fi: queued, ~15s sweep 5/10/15/20rpm both ways\n");
 			}
 			else if((cmd == 'g' || cmd == 'G')
 				&& (start + 1 < Usart1_Rec_Cnt)
@@ -434,12 +434,12 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				if (sub == 's')
 				{
 					M1_Gain_Req = 1;
-					Serial_SendString((char *)"# gs: queued, save live Kp/Ki/FF (~0.4s, motor brakes)\n");
+					Serial_SendFrameISR("# gs: queued, save live Kp/Ki/FF (~0.4s, motor brakes)\n");
 				}
 				else if (sub == 'c')
 				{
 					M1_Gain_Req = 2;
-					Serial_SendString((char *)"# gc: queued, erase record (code defaults on next boot)\n");
+					Serial_SendFrameISR("# gc: queued, erase record (code defaults on next boot)\n");
 				}
 				else if (sub == 'v')
 				{
@@ -454,11 +454,11 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 					   ~3-9min必须主循环上下文做, GainTune_Service(MODE3主循环)消费;
 					   期间电机反复正转+制动, 勿中途断电 */
 					M1_Gain_Tune_Req = 1;
-					Serial_SendString((char *)"# gt: queued, Kp(5turns)+Ki(10 samples)+step-verify, ~3-9min\n");
+					Serial_SendFrameISR("# gt: queued, Kp(5turns)+Ki(10 samples)+step-verify, ~3-9min\n");
 				}
 				else
 				{
-					Serial_SendString((char *)"Input format error\n");
+					Serial_SendFrameISR("Input format error\n");
 				}
 			}
 			else if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f') && (tail == '\n' || tail == '\r'))
@@ -482,19 +482,19 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 					   2026-11-11前原版(常数FF+无kick); 只发状态行不回显原帧——
 					   TX缓冲单帧, 连发两次会覆盖丢帧 */
 					M1_Fric_En = (cmd_val >= 0.5f) ? 1 : 0;
-					Serial_SendString(M1_Fric_En ? (char *)"# fric=1 learn+kick ON\n"
-					                             : (char *)"# fric=0 ROLLBACK const-FF no-kick\n");
+					Serial_SendFrameISR(M1_Fric_En ? "# fric=1 learn+kick ON\n"
+					                               : "# fric=0 ROLLBACK const-FF no-kick\n");
 				}
 				else
 				{
 					if (cmd == 'B' || cmd == 'b') M1_Uq_Cmd = cmd_val;    /* 电流模式: 目标Iq(A) */
 					else                          M1_Spd_Cmd = cmd_val;   /* 速度模式: 目标转速(rpm) */
-					Serial_SendString(str);
+					Serial_SendFrameISR(str);   /* 命令回显(收到的原始文本帧化) */
 				}
 			}
 			else
 			{
-					Serial_SendString((char *)"Input format error\n");
+					Serial_SendFrameISR("Input format error\n");
 			}
 		}
 		USART_ClearITPendingBit(USART1,USART_IT_IDLE);         //清除中断标志
@@ -533,6 +533,35 @@ void Serial_SendBuf(uint8_t *buf, uint16_t len)
 	TX_Len = len;
 	TX_Idx = 0;
 	USART_ITConfig(USART1, USART_IT_TXE, ENABLE);
+}
+
+/* ---- 调试文本帧(2026-11-30): 0xA5 + ASCII整行(含\n) + 0x5A, 语义见Serial.h ----
+   主循环变体: 先等在途异步帧(CSV)发完(TXEIE清零)再阻塞逐字节发——阻塞期间
+   TXEIE已关, TX中断不会插入, 帧字节连续; 阻塞时长≈(len+2)×87µs@115200
+   (~100字符≈9ms), 只在打印点发生, 控制环节拍无感。 */
+void Serial_SendFrameBuf(const uint8_t *p, uint16_t len)
+{
+	while (USART1->CR1 & USART_CR1_TXEIE) ;
+	Serial_SendByte(0xA5);
+	while (len--) Serial_SendByte(*p++);
+	Serial_SendByte(0x5A);
+}
+
+void Serial_SendFrame(const char *s)
+{
+	while (USART1->CR1 & USART_CR1_TXEIE) ;
+	Serial_SendByte(0xA5);
+	while (*s) Serial_SendByte((uint8_t)*s++);
+	Serial_SendByte(0x5A);
+}
+
+/* ISR变体: 不等TXEIE(TXE中断与本ISR同IRQ不重入, 等=死锁), 同IRQ互斥本身
+   保证帧字节连续; 代价是CSV异步帧可能被劈开围着本帧(既有行为, 帧完整) */
+void Serial_SendFrameISR(const char *s)
+{
+	Serial_SendByte(0xA5);
+	while (*s) Serial_SendByte((uint8_t)*s++);
+	Serial_SendByte(0x5A);
 }
 
 /* 发送字节数组 */

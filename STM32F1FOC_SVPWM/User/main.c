@@ -135,7 +135,7 @@ int main(void)
 		int len = sprintf(boot_line, "# curr offset IA=%u IB=%u counts\n",
 		                  (unsigned)(Current_Sensor1.offset_ia / ADC_VOLTS_PER_LSB),
 		                  (unsigned)(Current_Sensor1.offset_ib / ADC_VOLTS_PER_LSB));
-		Serial_SendBuf((uint8_t *)boot_line, len);
+		Serial_SendFrameBuf((uint8_t *)boot_line, (uint16_t)len);
 	}
 	Systick_CountMode();  //初始化嘀嗒定时器
 	FOC_TIM_Init();	//开启TIM2 15kHz标志位中断(计数器峰值=零矢量中心)
@@ -292,7 +292,10 @@ int main(void)
 						              (double)row[3], (double)row[4], (double)row[5]);
 					}
 #if CAP_META
-					Serial_SendBuf((uint8_t *)cap_line, len);   /* 表头+数据统一走非阻塞 */
+					if (dump_row < 2)
+						Serial_SendFrameBuf((uint8_t *)cap_line, (uint16_t)len);  /* 前两行#meta=调试帧(A5/5A) */
+					else
+						Serial_SendBuf((uint8_t *)cap_line, len);   /* 数据行=裸CSV(VOFA直读) */
 #else
 					if (dump_row >= 2) Serial_SendBuf((uint8_t *)cap_line, len);  /* 纯数字流, VOFA+直读 */
 #endif
@@ -556,7 +559,7 @@ int main(void)
 		len = sprintf(bline, "# PP: fwd=%d bwd=%d -> PP=%.2f (fwd<0 => DIR-1, fwd>0 => DIR+1)\n",
 		              (int)sum_f, (int)sum_b,
 		              (double)(4096.0f * ID_ROUNDS / (((fabsf((float)sum_f) + fabsf((float)sum_b)) / 2.0f))));
-		Serial_SendBuf((uint8_t *)bline, len);
+		Serial_SendFrameBuf((uint8_t *)bline, (uint16_t)len);
 		delay_ms(30);
 
 		/* ---- ② 零位三点: 0°已对齐(上轮末回0°), 读e0→120°→240° ---- */
@@ -571,11 +574,11 @@ int main(void)
 			while (r2 > 180.0f) r2 -= 360.0f;  while (r2 < -180.0f) r2 += 360.0f;
 			len = sprintf(bline, "# zero: e0=%.0f d120=%.0f d240=%.0f deg (expect ~120/240, scattered=cal fail)\n",
 			              (double)e0, (double)r1, (double)r2);
-			Serial_SendBuf((uint8_t *)bline, len);
+			Serial_SendFrameBuf((uint8_t *)bline, (uint16_t)len);
 			delay_ms(30);
 			len = sprintf(bline, "# cfg: PP=%d DIR=%d zero=%.1fdeg fault=%u\n",
 			              M1_PP, M1_DIR, (double)(M1_zero_elc_Angle * 180.0f / PI), M1_DRV_Fault);
-			Serial_SendBuf((uint8_t *)bline, len);
+			Serial_SendFrameBuf((uint8_t *)bline, (uint16_t)len);
 		}
 
 		/* ---- ③ 闭环试转: 生产电流环Iq=0.6A拉起~3s, Δcount=旋转直接证据 ----
@@ -603,7 +606,7 @@ int main(void)
 			d = (int)M1_count - (int)c_s;
 			if (d > 2048) d -= 4096; else if (d < -2048) d += 4096;
 			len = sprintf(bline, "# spin: dcount=%d (|d|>200=rotating)\n", d);
-			Serial_SendBuf((uint8_t *)bline, len);
+			Serial_SendFrameBuf((uint8_t *)bline, (uint16_t)len);
 		}
 
 		/* 自检完毕: 断激励闲置 */

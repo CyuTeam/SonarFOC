@@ -60,4 +60,18 @@ void Serial_SendByte(uint8_t Byte);
 void Serial_SendBuf(uint8_t *buf, uint16_t len);
 void Serial_SendFloatNumber(float FloatNumber,uint8_t Int_Length, uint8_t Float_Length);
 
+/* ---- 调试文本帧(2026-11-30): 0xA5 + ASCII整行(含\n) + 0x5A ----
+   上位机按帧头帧尾切分调试文本, 与裸CSV遥测行(逗号数字流)区分; 行内容均
+   为ASCII(无>0x7F字节), 帧内不会出现A5/5A碰撞, 无需转义。
+   !!两个上下文变体, 用错会死锁:
+   - Serial_SendFrame/FrameBuf = 主循环上下文(服务/boot/电机整定打印):
+     先等在途异步帧(CSV)发完再阻塞发, 帧字节连续;
+   - Serial_SendFrameISR = 仅限USART1_IRQHandler内(命令ack): !!绝不能等
+     TXEIE——TXE中断与本ISR同源不重入, 等=死锁, 直接阻塞发(同IRQ互斥
+     保证帧连续; 若CSV正在异步发送会被劈成两半围着帧, 丢一行CSV属既有
+     行为, 帧本身完整)。 */
+void Serial_SendFrame(const char *s);                    /* 调试帧: A5+null结尾整行+5A(主循环) */
+void Serial_SendFrameBuf(const uint8_t *p, uint16_t len);/* 同上, sprintf缓冲版(主循环) */
+void Serial_SendFrameISR(const char *s);                 /* 同上, USART1 ISR内ack专用(不等TXEIE) */
+
 #endif

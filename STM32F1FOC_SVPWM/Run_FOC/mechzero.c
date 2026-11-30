@@ -136,7 +136,7 @@ void MechZero_Init(void)
 		/* 无记录/损坏: 零位=0, 声呐上报退化成裸count(与旧固件逐字节兼容) */
 		len = sprintf(line, "# mechzero: NO RECORD -> zero=0 (send 'zp' to calibrate)\n");
 	}
-	Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 }
 
 /* zp主循环服务: 消费M1_MechZero_Req, 整段阻塞约1s(TIM2_Flag布尔无溢出, 遥测断1s无害) */
@@ -189,7 +189,7 @@ void MechZero_Service(void)
 	{
 		len = sprintf(line, "# zp: REJECT moving (spread=%u) -- wait stop, resend\n",
 		              (unsigned)spread);
-		Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 		return;
 	}
 
@@ -208,5 +208,5 @@ void MechZero_Service(void)
 		len = sprintf(line, "# zp: FLASH FAIL (zero=%u in RAM only, retry)\n",
 		              (unsigned)zero);
 	}
-	Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 }

@@ -169,7 +169,7 @@ void GainStore_Init(void)
 		/* 无记录/损坏: 沿用main.c代码默认, 调机后gs/gt入库 */
 		len = sprintf(line, "# gain: NO RECORD -> code defaults (tune then send 'gt' or 'gs')\n");
 	}
-	Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 }
 
 /* gs/gc/gv主循环服务: 消费M1_Gain_Req(MODE3上下文)。
@@ -197,13 +197,13 @@ void GainStore_Service(void)
 		else
 			len = sprintf(line, "# gain: RAM Kp=%.4f Ki=%.4f FF=%.3f zero=%.1f | FLASH none\n",
 			              (double)kp, (double)ki, (double)ff, (double)zero);
-		Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 		return;
 	}
 
 	if (M1_DRV_Fault)
 	{
-		Serial_SendString((char *)"# gs/gc: ABORT drv-fault\n");
+		Serial_SendFrame("# gs/gc: ABORT drv-fault\n");
 		return;
 	}
 
@@ -252,7 +252,7 @@ void GainStore_Service(void)
 	M1_SPD_PI.integ = 0.0f; M1_SPD_PI.primed = 0;
 	M1_Spd_IqCmd = 0.0f;    M1_Spd_rpm = 0.0f;
 
-	Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 }
 
 /* ============ 自动整定("gt"命令, 2026-11-27; 11-27晚三修) ============
@@ -494,7 +494,7 @@ static uint8_t gt_ki_sweep(float *p_ki)
 		len += sprintf(line + len, "%s%s\n",
 		               stall_hit ? " (stall)" : "",
 		               (n_smp < GT_SAMPLE_N) ? " (tmo)" : "");
-		Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 
 		if (n_smp < GT_SAMPLE_N) { *p_ki = ki; return 0; }  /* 总超时: 样本不满, 撤 */
 
@@ -550,7 +550,8 @@ static uint8_t gt_ki_sweep(float *p_ki)
    值仍可信)。!!入口严禁gt_arm/清积分: 交棒integ正处于10rpm平衡点,
    清了首周期测的是积分重建暂态全废; Ki/Kp一律活换(阶段2姿势), 收尾
    清积分属外层入库路径的gt_arm。打印只在周期边界(≥3s间隔), tick循环
-   内禁打印(Serial_SendBuf背靠背忙等~9ms冻结控制拍)。 */
+   内禁打印(帧发送阻塞~9ms/百字符会冻结控制拍); 调试行统一A5/5A帧封装
+   (Serial_SendFrameBuf, 上位机按帧切分, 2026-11-30), CSV遥测保持裸文本。 */
 #define GT_VFY_STEP_RPM    5.0f    /* 阶跃幅度(10→15→10): 15>黏滑区(~4rpm)保真, err5<积分钳位25全程参与 */
 #define GT_VFY_WASH_S      3.0f    /* 每周期洗牌窗: 活换Ki/Kp后换挡暂态冲刷(integ不清, 平衡点由摩擦定不变) */
 #define GT_VFY_UP_S        4.0f    /* 上阶跃窗: 暂态+稳态(含2-3Hz摆锤两个周期; Ki偏低残差也在此窗暴露) */
@@ -590,14 +591,9 @@ struct GT_Vfy {
 #define GT_VFY_FAIL   1   /* 指标超门(可精调) */
 #define GT_VFY_ABORT  2   /* 停滞/未起/超时/故障: 中止精调回退好值, 外层照常入库 */
 
-static char gt_vline[128];   /* 阶段3打印行缓冲: static(TXE中断从调用方缓冲异步发送,
-                               跨函数返回, 栈buffer会被覆写——11-17四号案同源) */
-
-/* 等上一行TXE发完再复用gt_vline(Serial_SendBuf从调用方缓冲异步发, 背靠背打印须先排空) */
-static void gt_tx_wait(void)
-{
-	while (USART1->CR1 & USART_CR1_TXEIE) ;
-}
+static char gt_vline[128];   /* 阶段3打印行缓冲: static(发送跨函数返回, 栈buffer会被
+                               覆写——11-17四号案同源); 帧发送Serial_SendFrameBuf阻塞
+                               发完才返回, 复用前无需再等TXE(gt_tx_wait已删) */
 
 /* 归一化品质标量J=max(|mE|/门, OSu/门, OSd/门): J≤1即PASS, 跨轮可比(变差判据用) */
 static float gt_vfy_J(const struct GT_Vfy *v)
@@ -631,12 +627,11 @@ static const char *gt_vfy_tag(uint8_t st, const struct GT_Vfy *v)
 static void gt_vfy_print(int cyc, float ki, const struct GT_Vfy *v, const char *tag)
 {
 	int len;
-	gt_tx_wait();
-	len = sprintf(gt_vline, "# gt: vfy%d Ki=%.4f mE=%+.1f OSu=%.1f OSd=%.1f rt=%.1f st=%.1f p2p=%.1f w=%.1fHz %s\n",
+len = sprintf(gt_vline, "# gt: vfy%d Ki=%.4f mE=%+.1f OSu=%.1f OSd=%.1f rt=%.1f st=%.1f p2p=%.1f w=%.1fHz %s\n",
 	              cyc, (double)ki, (double)v->mean_err, (double)v->os_up, (double)v->os_dn,
 	              (double)v->rise_s, (double)v->settle_s, (double)v->wob_p2p,
 	              (double)v->wob_freq, tag);
-	Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 }
 
 /* 一个完整体检周期(洗牌3s+上4s+下4s=11s): 唯一等待点gt_tick, 每拍流式更新指标。
@@ -791,12 +786,11 @@ static void gt_phase3(float *p_kp, float *p_ki)
 	}
 	gt_t = 0.0f;                     /* 阶段3总超时基准 */
 
-	gt_tx_wait();
-	len = sprintf(gt_vline, "# gt: p3 step=+/-%.0frpm gates mE<=%.1f OSu<=%.1f OSd<=%.1f tick=%.0fus (%.0fs/cyc)\n",
+len = sprintf(gt_vline, "# gt: p3 step=+/-%.0frpm gates mE<=%.1f OSu<=%.1f OSd<=%.1f tick=%.0fus (%.0fs/cyc)\n",
 	              (double)GT_VFY_STEP_RPM, (double)GT_VFY_MEAN_LIM, (double)GT_VFY_OSUP_LIM,
 	              (double)GT_VFY_OSDN_LIM, (double)tick_us,
 	              (double)(GT_VFY_WASH_S + GT_VFY_UP_S + GT_VFY_DN_S));
-	Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 
 	/* 周期1: 体检阶段2交棒值 */
 	st = gt_vfy_cycle(&v); n_cyc++;
@@ -815,19 +809,17 @@ static void gt_phase3(float *p_kp, float *p_ki)
 		ki_next = up ? ki * GT_KI_UP_MULT : ki * GT_KI_DN_MULT;
 		if ((up && ki_next > GT_KI_MAX) || (!up && ki_next < GT_KI_MIN))
 		{
-			gt_tx_wait();
-			len = sprintf(gt_vline, "# gt: tune stop: Ki=%.4f at %s limit\n",
+len = sprintf(gt_vline, "# gt: tune stop: Ki=%.4f at %s limit\n",
 			              (double)ki, up ? "UPPER" : "LOWER");
-			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+			Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 			break;
 		}
 		if (fabsf(ki_next - ki) < 1e-6f) break;   /* 钳位无进展, 静默收口 */
 
-		gt_tx_wait();
-		len = sprintf(gt_vline, "# gt: tune r=%d mE=%+.1f -> Ki %.4f->%.4f (%s, J=%.2f)\n",
+len = sprintf(gt_vline, "# gt: tune r=%d mE=%+.1f -> Ki %.4f->%.4f (%s, J=%.2f)\n",
 		              r, (double)v.mean_err, (double)ki, (double)ki_next,
 		              up ? "up" : "dn", (double)gt_vfy_J(&v));
-		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 
 		M1_SPD_PI.Ki = ki_next;       /* 活换不清积分(阶段2姿势) */
 		ki_prev = ki; ki = ki_next;
@@ -839,10 +831,9 @@ static void gt_phase3(float *p_kp, float *p_ki)
 		if (J > J_prev + GT_VFY_J_SLACK)
 		{   /* 变差: 回退上一轮(裕度偏宽防误杀好值, 假变好只多花一轮有界) */
 			ki = ki_prev; M1_SPD_PI.Ki = ki_prev;
-			gt_tx_wait();
-			len = sprintf(gt_vline, "# gt: worse J=%.2f>%.2f+%.1f -> keep Ki=%.4f\n",
+len = sprintf(gt_vline, "# gt: worse J=%.2f>%.2f+%.1f -> keep Ki=%.4f\n",
 			              (double)J, (double)J_prev, (double)GT_VFY_J_SLACK, (double)ki);
-			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+			Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 			break;
 		}
 		J_prev = J;
@@ -853,25 +844,22 @@ static void gt_phase3(float *p_kp, float *p_ki)
 	if (ki != ki_best)
 	{
 		ki = ki_best; M1_SPD_PI.Ki = ki_best;
-		gt_tx_wait();
-		len = sprintf(gt_vline, "# gt: keep-best Ki=%.4f J=%.2f\n",
+len = sprintf(gt_vline, "# gt: keep-best Ki=%.4f J=%.2f\n",
 		              (double)ki, (double)J_best);
-		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 	}
 
 	/* Kp边际试探: 仅精调以PASS收尾才做(基准p2p=最后PASS周期, 同装配秒级
 	   间隔的相对差, 黏滑混淆抵消——绝对值有混淆相对差没有) */
 	if (st != GT_VFY_PASS)
 	{
-		gt_tx_wait();
-		len = sprintf(gt_vline, "# gt: probe skip (refine not passed)\n");
-		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+len = sprintf(gt_vline, "# gt: probe skip (refine not passed)\n");
+		Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 	}
 	else if (kp * GT_KP_PROBE_MULT > GT_KP_MAX)
 	{
-		gt_tx_wait();
-		len = sprintf(gt_vline, "# gt: probe skip (Kp cap %.2f)\n", (double)GT_KP_MAX);
-		Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+len = sprintf(gt_vline, "# gt: probe skip (Kp cap %.2f)\n", (double)GT_KP_MAX);
+		Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 	}
 	else
 	{
@@ -883,27 +871,24 @@ static void gt_phase3(float *p_kp, float *p_ki)
 		if (st == GT_VFY_PASS && v.wob_p2p <= p2p_base + GT_PROBE_WOB_SLACK)
 		{
 			kp = kp_p;                /* 采纳: 摩擦裕量(防"过5圈后停滞"史实) */
-			gt_tx_wait();
-			len = sprintf(gt_vline, "# gt: probe Kp=%.4f p2p=%.1f(%+.1f) ADOPT\n",
+len = sprintf(gt_vline, "# gt: probe Kp=%.4f p2p=%.1f(%+.1f) ADOPT\n",
 			              (double)kp, (double)v.wob_p2p, (double)(v.wob_p2p - p2p_base));
-			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+			Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 		}
 		else
 		{
 			M1_SPD_PI.Kp = kp;        /* 回退: 测速滞后摆锤(2-3Hz)或体检变差 */
-			gt_tx_wait();
-			len = sprintf(gt_vline, "# gt: probe Kp=%.4f p2p=%.1f(%+.1f) REJECT (keep %.4f)\n",
+len = sprintf(gt_vline, "# gt: probe Kp=%.4f p2p=%.1f(%+.1f) REJECT (keep %.4f)\n",
 			              (double)kp_p, (double)v.wob_p2p, (double)(v.wob_p2p - p2p_base), (double)kp);
-			Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+			Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 		}
 	}
 
 	*p_kp = kp;
 	*p_ki = ki;
-	gt_tx_wait();
-	len = sprintf(gt_vline, "# gt: p3 done Kp=%.4f Ki=%.4f (%d cyc, %.0fs)\n",
+len = sprintf(gt_vline, "# gt: p3 done Kp=%.4f Ki=%.4f (%d cyc, %.0fs)\n",
 	              (double)kp, (double)ki, n_cyc, (double)gt_t);
-	Serial_SendBuf((uint8_t *)gt_vline, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)gt_vline, (uint16_t)len);
 }
 
 /* gt主循环服务: 消费M1_Gain_Tune_Req, 阻塞~3-9min, 末尾入库+恢复态 */
@@ -919,12 +904,12 @@ void GainTune_Service(void)
 
 	if (M1_DRV_Fault)
 	{
-		Serial_SendString((char *)"# gt: ABORT drv-fault\n");
+		Serial_SendFrame("# gt: ABORT drv-fault\n");
 		return;
 	}
 	if (M1_Fric_En)
 	{
-		Serial_SendString((char *)"# gt: ABORT send 'F0' first (kick breaks stalls, masks the Kp test)\n");
+		Serial_SendFrame("# gt: ABORT send 'F0' first (kick breaks stalls, masks the Kp test)\n");
 		return;
 	}
 
@@ -932,7 +917,7 @@ void GainTune_Service(void)
 	len = sprintf(line, "# gt: start tgt=%.0frpm FF=%.3f dir=+ : zero-cal %.0fV, Kp %.3f-%.2f (Iq cap %.1fA), Ki live-sweep\n",
 	              (double)GT_SPD_RPM, (double)M1_SPD_FF, (double)GT_ZERO_UQ,
 	              (double)GT_KP_START, (double)GT_KP_MAX, (double)IQ_LIMIT_BENCH);
-	Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+	Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 	gt_brake(GS_BRAKE_MS + 100);   /* 入场先停稳(可能带着V命令在转) */
 
 	/* ---- 阶段0: 电零位三点校准(Check_Sensor v3, 电机步进~4s) ----
@@ -945,7 +930,7 @@ void GainTune_Service(void)
 	{
 		int zlen = sprintf(line, "# gt: zero calibrating %.0fV, motor steps (~4s)\n",
 		                   (double)GT_ZERO_UQ);
-		Serial_SendBuf((uint8_t *)line, (uint16_t)zlen);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)zlen);
 	}
 	Check_Sensor_Uq(GT_ZERO_UQ);
 
@@ -957,7 +942,7 @@ void GainTune_Service(void)
 		len = sprintf(line, "# gt: Kp=%.4f -> %.1f turns %s\n",
 		              (double)kp, (double)turns,
 		              (st == GT_RUN_OK) ? "PASS" : (st == GT_RUN_STALL) ? "STALL" : "TIMEOUT");
-		Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 		if (st == GT_RUN_OK) { ok_kp = 1; break; }   /* 不刹车: 旋着交棒阶段2 */
 		gt_brake(GS_BRAKE_MS);                        /* 失败档: 制动回静止再试下档 */
 		kp *= GT_KP_MULT;
@@ -968,7 +953,7 @@ void GainTune_Service(void)
 		gt_brake(GS_BRAKE_MS);          /* 收尾制动+恢复入口前PI值, 不入库 */
 		gt_arm(kp0, ki0);
 		M1_Spd_rpm = 0.0f;
-		Serial_SendString((char *)"# gt: FAIL no Kp passed 5 turns -- check zero/DIR/mechanics (top steps already at ~1.4A Iq ceiling)\n");
+		Serial_SendFrame("# gt: FAIL no Kp passed 5 turns -- check zero/DIR/mechanics (top steps already at ~1.4A Iq ceiling)\n");
 		return;
 	}
 
@@ -990,7 +975,7 @@ void GainTune_Service(void)
 		else
 			len = sprintf(line, "# gt: FLASH FAIL (Kp=%.4f Ki=%.4f live in RAM) -- retry 'gs'\n",
 			              (double)kp, (double)ki);
-		Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 		gt_arm(kp, ki);                 /* PI增益=整定值, 清积分器 */
 	}
 	else
@@ -998,6 +983,6 @@ void GainTune_Service(void)
 		gt_arm(kp0, ki0);               /* 恢复入口前值 */
 		len = sprintf(line, "# gt: FAIL Ki -- Kp=%.4f found, last Ki=%.4f; cnt always<4 = FF short of friction, cnt always>6 = check mechanics\n",
 		              (double)kp, (double)ki);
-		Serial_SendBuf((uint8_t *)line, (uint16_t)len);
+		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 	}
 }

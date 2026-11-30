@@ -335,7 +335,7 @@ static uint8_t fi_point(int dir, float gear_rpm, float settle_s, float *p_I, uin
 	len = sprintf(pline, "# fi: %s%.0frpm I=%.2f F=%.3fA d=%.0fdeg %s\n",
 	              (dir > 0) ? "+" : "-", (double)gear_rpm, (double)iq_try,
 	              (double)fric, (double)deg, ok ? "ok" : "FAIL");
-	Serial_SendBuf((uint8_t *)pline, len);
+	Serial_SendFrameBuf((uint8_t *)pline, (uint16_t)len);
 	return ok;
 }
 
@@ -351,7 +351,7 @@ void M1_Fric_ID_Service(void)
 	M1_Fric_ID_Req = 0;
 	if (M1_DRV_Fault)
 	{
-		Serial_SendString((char *)"# fi: ABORT drv-fault\n");
+		Serial_SendFrame("# fi: ABORT drv-fault\n");
 		return;
 	}
 
@@ -380,7 +380,7 @@ void M1_Fric_ID_Service(void)
 	              (double)fric_pos[0], (double)fric_pos[3], (double)fric_pos[5], (double)fric_pos[8],
 	              (double)fric_neg[0], (double)fric_neg[3], (double)fric_neg[5], (double)fric_neg[8],
 	              M1_Fric_En ? "" : " (fric=0: FF/kick OFF)");
-	Serial_SendBuf((uint8_t *)sline, len);
+	Serial_SendFrameBuf((uint8_t *)sline, (uint16_t)len);
 }
 
 /* ============ 命令档自动辨识钩("即装即用", 2026-11-24二) ============
@@ -603,8 +603,8 @@ void DRV_Fault_Poll(void)
 			M1_DRV_Fault = faulty;
 			if (!Sonar_Link_Alive)
 			{
-				if (faulty) Serial_SendBuf((uint8_t *)"DRV FAULT\n", sizeof("DRV FAULT\n") - 1);
-				else        Serial_SendBuf((uint8_t *)"DRV OK\n",    sizeof("DRV OK\n") - 1);
+				if (faulty) Serial_SendFrame("DRV FAULT\n");
+				else        Serial_SendFrame("DRV OK\n");
 			}
 		}
 	}
@@ -780,7 +780,7 @@ void Check_Sensor_Uq(float uq_align)
 	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f deg @%.0fV\n",
 	              (double)est[0], (double)est[1], (double)est[2],
 	              (double)(M1_zero_elc_Angle * 180.0f / PI), (double)uq_align);
-	Serial_SendBuf((uint8_t *)zline, len);
+	Serial_SendFrameBuf((uint8_t *)zline, (uint16_t)len);
 }
 
 /* 默认5V对齐(开机校准路径, 行为同11-16~11-27); gt重装整定走Check_Sensor_Uq(8V)强拖 */
