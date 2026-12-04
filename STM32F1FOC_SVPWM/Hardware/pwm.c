@@ -52,7 +52,7 @@ void PWM_Init(void)
 	TIM_TimeBaseStructInit(&TIM_TimeBaseInitStructure);
 	TIM_TimeBaseInitStructure.TIM_ClockDivision = TIM_CKD_DIV1;
 	TIM_TimeBaseInitStructure.TIM_CounterMode = TIM_CounterMode_CenterAligned1;
-	TIM_TimeBaseInitStructure.TIM_Period = 2400 - 1;     /* 72MHz/(2*2400)=15kHz */
+	TIM_TimeBaseInitStructure.TIM_Period = 360 - 1;     /* 72MHz/(2*2400)=15kHz */
 	TIM_TimeBaseInitStructure.TIM_Prescaler = 1 - 1;
 	TIM_TimeBaseInitStructure.TIM_RepetitionCounter = 0;
 

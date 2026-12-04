@@ -21,7 +21,7 @@
    (2026-11-05第二轮捕获V/I精确反平行180°定案: (+2,-2)在湿端=全局反号, 电流环正反馈钉死) */
 #define M1_ADC_AB_SWAP  1
 
-#define PWM_ARR  2400.0f   /* 中心对齐ARR: 72MHz/(2*2400) = 15kHz, 分辨率2400 */
+#define PWM_ARR  360.0f   /* 中心对齐ARR: 72MHz/(2*2400) = 15kHz, 分辨率2400 */
 
 void PWM_Init(void);
 void M1_PWM_A(float Compare);
