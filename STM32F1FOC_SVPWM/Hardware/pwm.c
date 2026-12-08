@@ -109,6 +109,8 @@ void M1_PWM_C(float Compare)
 {
 	TIM_SetCompare4(TIM2, (uint16_t)Compare);
 }
+
+
 #else
 /* 旧板: A相=TIM2 CH4(PA3), C相=TIM3 CH2(PA7) */
 void M1_PWM_A(float Compare)
