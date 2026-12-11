@@ -24,6 +24,8 @@
 extern float   OL_Throttle;   /* 遥测: 当前油门-1~+1 */
 extern float   OL_FreqElec;   /* 遥测: 当前电频率Hz(带符号, 正=前进) */
 extern float   OL_F_Max;      /* 遥测: 当前满油门电频率Hz('F'命令可改) */
+extern float   OL_DF;         /* 遥测: 当前电频率爬升率Hz/s('D'命令可改) */
+extern float   OL_AdvDeg;     /* 遥测: 当前满速换相超前角°('A'命令可改) */
 extern float   OL_Uout;       /* 遥测: 当前输出电压V('B'覆盖时=覆盖值) */
 extern float   OL_Rpm;        /* 遥测: 电频率换算机械rpm(给定值非实测) */
 extern uint8_t OL_State;      /* 遥测: 状态机(OL_STATE_xxx) */

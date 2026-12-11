@@ -20,8 +20,11 @@
  *          +2µs栅极放电保护; TIM1 BDTR另有1µs硬件死区(为改板CHxN预留)
  *
  *          串口命令(Serial.c解析): 'V±油门\n'(-1~+1) / 'B电压V\n'(恒压覆盖,
- *          输出统一受OL_U_LIMIT宏限幅, B0回压频曲线) / 'F频率Hz\n'(1~400改
- *          满油门电频率上限, F0回编译默认)
+ *          诊断通道走专用顶OL_U_B_MAX不受U_LIMIT钳, B0回压频曲线) / 'F频率Hz\n'
+ *          (1~400改满油门电频率上限, F0回编译默认) / 'D爬升率Hz/s\n'(1~100改
+ *          电频率爬升率, D0回编译默认; 12-08失步排查: DF 5vs20是仅存代码差异)
+ *          / 'A超前角°\n'(0~40改换相超前角, A0关, 满速生效随频率线性;
+ *          12-08: B10@0.7仍失步判相位滞后, 超前换相补偿电流滞后角)
  */
 
 #include "stm32f10x.h"
@@ -31,7 +34,7 @@
 #include <math.h>
 
 /* ================= 开环V/F参数区(换电机/推进器只改这里) ================= */
-#define OL_VBUS          16.6f   /* 母线电压V(占空比=U/Vbus换算基准);
+#define OL_VBUS          24.0f   /* 母线电压V(占空比=U/Vbus换算基准);
                                    2026-11-14台架电源24V(原16.7=4S设定, 实际24V下
                                    输出电压虚高44%); 上船按电池实际电压改回 */
 #define OL_PP            7       /* 极对数: 仅遥测换算rpm, 不参与控制 */
@@ -43,26 +46,40 @@
 #define OL_DF_MAX        5.0f    /* 电频率爬升率Hz/s(升/降频同限); 11-27台架20Hz/s
                                    在0.6档即失步, 降5后0.6/0.7过(该改动一直未入库,
                                    12-05水中0.7失步后补回); 水负载更重, 边界待扫定 */
+#define OL_DF_MAX_LIMIT  100.0f  /* 'D'命令接受的爬升率上限Hz/s(防误输) */
 #define OL_U_ALIGN       5.0f    /* 转子对齐电压V(扇区0恒定驱动) */
 #define OL_T_ALIGN_MS    3000    /* 对齐保持ms(转子+螺旋桨惯量越大越长) */
 #define OL_U_MIN         3.0f    /* 电压曲线起始V(低速端, 已验证) */
-#define OL_U_MAX         9.0f    /* 电压天花板V(六步制U=D×Vbus直接加在两相
-                                   绕组串联上, 输出比SVPWM同值更"足", 台架重扫) */
-#define OL_U_LIMIT       5.0f    /* 输出电压硬顶V: 压频曲线与'B'覆盖一律受此限幅
-                                   (无限流环, 失步电流∝U需盯母流)。11-27曾5→7→9:
-                                   0.8=7.8V仍失步, 时记"160Hz稳态天花板"; 12-08
-                                   岸上长跑9V稳态自发失步(分钟级, 5V钳位不长失)
-                                   → 判疑过流发热(空中无水冷, 电流∝U热∝U²,
-                                   Ke温漂侵蚀裕量成正反馈, 钳位实为电流限),
-                                   回退5V; "160Hz天花板"疑热边界非频率边界,
-                                   待'B'电压阶梯复验; 水中0.7失步当时已是9V,
-                                   抬顶无收益 */
+#define OL_U_MAX         9.0f    /* 压频曲线满频电压V。12-08晚判: U_MAX=12版曲线
+                                   0.6档8.4V提速即失步, 而同日9V版0.6档6.6V可稳
+                                   到顶——同频120Hz电压更高反而更早失步 → 过励磁
+                                   失稳(hunting嫌疑)非转矩不足, 天花板模型对该失步
+                                   失效, 回退9; 0.7电压不足部分用mid-run 'B'+'A'
+                                   超前角测, 定案后回填; 低速端U_MIN=3V温和起动
+                                   不变, B起步前必B0(12V@0.5Hz≈4倍起动转矩必失步) */
+#define OL_U_LIMIT       12.0f    /* 输出电压硬顶V: 只钳压频曲线('B'诊断覆盖走
+                                   专用顶OL_U_B_MAX); 无限流环, 失步电流∝U需盯
+                                   母流。11-27曾5→7→9; 12-08岸上9V与5V同样几十
+                                   秒失步且电机不烫→热假说否决, 回退定案5V;
+                                   "160Hz稳态天花板"原判存疑, 待'B'阶梯复验 */
+#define OL_U_B_MAX       9.0f   /* 'B'恒压覆盖专用电压顶V: 诊断通道不受U_LIMIT
+                                   钳(12-08踩坑: U_LIMIT=5时B6被静默钳成B5,
+                                   "B6没用"实为电压根本没加上, 阶梯测试空炮);
+                                   堵转电流≈U/(2R)≈1.1A@12V, B7以上全程盯母流 */
 #define OL_THR_START     0.10f   /* 起动油门门限(低于此视为停) */
 #define OL_STOP_HZ       0.2f    /* RUN态降频到此值以下且油门为零→回IDLE */
 #define OL_THR_LIMIT     1.00f   /* 调试油门限幅(串口命令封顶);
                                    参数定稿后建议改回0.5~1.0按船况 */
 #define OL_DUTY_MAX      0.95f   /* 源相占空比上限: 保留5%下管时间给FD6288
                                    自举电容充电, 防100%直通自举失效 */
+#define OL_ADV_DEG      0.0f    /* 满速换相超前角°电角度(编译默认0=关, 'A'命令扫)。
+                                   12-08 B10(真10V)@0.7仍失步→判电压幅值已非瓶颈,
+                                   剩余嫌疑=相电流相位滞后: 电流建立τ=L/R≈375µs,
+                                   滞后角atan(ωL/R)@140Hz≈18°, 叠加六步60°窗内
+                                   换相电流从头建立的固有滞后→有效转矩角偏离最优;
+                                   超前换相(hobby电调"进角")把换相点前移补偿之。
+                                   随频率线性生效: 低速≈0不动起步, 满速=设定值 */
+#define OL_ADV_LIMIT     40.0f  /* 'A'命令接受的超前角上限°(防误输) */
 /* 派生常量 */
 #define OL_TS            (1.0f / 15000.0f)                  /* 控制周期s(15kHz) */
 #define _2PI             6.28318530718f
@@ -73,11 +90,15 @@
 
 extern float M1_Uq_Cmd;       /* 定义在Serial.c('B'命令), 开环用作台架电压覆盖V */
 extern float M1_Fmax_Cmd;     /* 定义在Serial.c('F'命令): >0=运行时满油门电频率Hz */
+extern float M1_Df_Cmd;       /* 定义在Serial.c('D'命令): >0=运行时爬升率Hz/s */
+extern float M1_Adv_Cmd;      /* 定义在Serial.c('A'命令): 换相超前角°(0=关) */
 
 /* 遥测量 */
 float   OL_Throttle = 0.0f;
 float   OL_FreqElec = 0.0f;
 float   OL_F_Max = OL_F_MAX_ELEC;   /* 当前满油门电频率Hz('F'命令可改) */
+float   OL_DF = OL_DF_MAX;          /* 当前电频率爬升率Hz/s('D'命令可改) */
+float   OL_AdvDeg = OL_ADV_DEG;     /* 当前满速超前角°('A'命令可改) */
 float   OL_Uout = 0.0f;
 float   OL_Rpm = 0.0f;
 uint8_t OL_State = OL_STATE_IDLE;
@@ -183,6 +204,18 @@ void OpenLoop_Tick(void)
 	else
 		OL_F_Max = OL_F_MAX_ELEC;
 
+	/* ---- 2b. 电频率爬升率: 'D'命令运行时改(D0/未发=编译默认) ---- */
+	if (M1_Df_Cmd >= 1.0f && M1_Df_Cmd <= OL_DF_MAX_LIMIT)
+		OL_DF = M1_Df_Cmd;
+	else
+		OL_DF = OL_DF_MAX;
+
+	/* ---- 2c. 换相超前角: 'A'命令运行时改(A0/未发=编译默认0=关) ---- */
+	if (M1_Adv_Cmd >= 0.0f && M1_Adv_Cmd <= OL_ADV_LIMIT)
+		OL_AdvDeg = M1_Adv_Cmd;
+	else
+		OL_AdvDeg = OL_ADV_DEG;
+
 	/* ---- 3. 状态机 ---- */
 	switch (state)
 	{
@@ -219,7 +252,7 @@ void OpenLoop_Tick(void)
 	{
 		/* 目标电频率=油门×上限, 斜坡逼近(油门归零自然降频停转) */
 		float f_tgt = thr * OL_F_Max;
-		f_elec += constrain(f_tgt - f_elec, -OL_DF_MAX * OL_TS, OL_DF_MAX * OL_TS);
+		f_elec += constrain(f_tgt - f_elec, -OL_DF * OL_TS, OL_DF * OL_TS);
 
 		/* 角度积分(每拍归一化, 防float大数精度流失);
 		   θ减=反向旋转, 同一扇区表自动逆向遍历 */
@@ -231,22 +264,31 @@ void OpenLoop_Tick(void)
 		u_out = OL_U_MIN + (OL_U_MAX - OL_U_MIN) * fabsf(f_elec) / OL_F_Max;
 		if (u_out > OL_U_MAX) u_out = OL_U_MAX;
 
-		/* 台架电压覆盖: 串口'B'+电压V直接指定恒压(B0=回压频曲线), 无串口
-		   上限检查, 统一受OL_U_LIMIT宏限幅; 用法: 先B设电压再升油门档,
-		   逐档找同步边界; 注意无限流环, 失步时电流≈U/(2R相), 每档≤10s盯母流 */
-		if (M1_Uq_Cmd > 0.0f) u_out = M1_Uq_Cmd;
-
-		/* 电压硬顶: 压频曲线与'B'覆盖一律≤OL_U_LIMIT(台架期先限5V) */
+		/* 电压硬顶: 只钳压频曲线('B'诊断覆盖除外, 见下) */
 		if (u_out > OL_U_LIMIT) u_out = OL_U_LIMIT;
+
+		/* 台架电压覆盖: 串口'B'+电压V直接指定恒压(B0=回压频曲线)。
+		   12-08踩坑修正: 原"B覆盖也受U_LIMIT钳"使U_LIMIT=5时B6被静默
+		   钳成B5, "B6没用"实为电压根本没加上(阶梯测试空炮)——B是诊断
+		   通道, 改走专用顶OL_U_B_MAX不受U_LIMIT钳; 无限流环, 失步时
+		   电流≈U/(2R相), B7以上每档≤10s全程盯母流 */
+		if (M1_Uq_Cmd > 0.0f) u_out = constrain(M1_Uq_Cmd, 0.0f, OL_U_B_MAX);
 
 		/* 占空比=U/Vbus(六步: D×Vbus直接加在导通两相绕组串联上),
 		   上限95%保FD6288自举刷新 */
 		duty = (uint16_t)(constrain(u_out / voltage_power_supply,
 		                            0.0f, OL_DUTY_MAX) * PWM_ARR);
 
-		/* 扇区号θ/60°→查表输出(换相由OL_SectorDrive先断后通) */
+		/* 扇区号θ/60°→查表输出(换相由OL_SectorDrive先断后通)。
+		   换相超前: 换相点沿运动方向前移adv(随频率线性, 满速=OL_AdvDeg),
+		   正转θ增取+、反转θ减取−(反转θ在减, 前移=更小角度);
+		   起步f≈0时adv≈0, 不影响起动矢量 */
 		{
-			int8_t k = (int8_t)(angle * (6.0f / _2PI));
+			float adv = OL_AdvDeg * (fabsf(f_elec) / OL_F_Max) * (_2PI / 360.0f);
+			float ang_eff = angle + (f_elec >= 0.0f ? adv : -adv);
+			if (ang_eff >= _2PI)      ang_eff -= _2PI;   /* 归一化护栏 */
+			else if (ang_eff < 0.0f)  ang_eff += _2PI; 
+			int8_t k = (int8_t)(ang_eff * (6.0f / _2PI));
 			if (k > 5)  k = 5;      /* float边界护栏 */
 			if (k < 0)  k = 0;
 			OL_SectorDrive(k, duty);

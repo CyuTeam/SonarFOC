@@ -5,9 +5,12 @@
  *          (旧板USART1在PA9/PA10, 新板这两脚已被TIM1上桥PWM占用)
  *          文本命令(帧尾'\n'或'\r'):
  *            'V'+油门\n (-1~+1) → M1_Spd_Cmd   开环油门, 发一次保持(V0停)
- *            'B'+电压V\n → M1_Uq_Cmd  恒压覆盖(B0=回压频曲线; 无串口上限,
- *                                    输出统一受OL_U_LIMIT宏限幅)
+ *            'B'+电压V\n → M1_Uq_Cmd  恒压覆盖(B0=回压频曲线; 诊断通道, 上限
+ *                                    OL_U_B_MAX不受OL_U_LIMIT钳)
  *            'F'+频率Hz\n (1~400) → M1_Fmax_Cmd 满油门电频率上限(F0=回编译默认)
+ *            'D'+爬升率Hz/s\n (1~100) → M1_Df_Cmd 电频率爬升率(D0=回编译默认)
+ *            'A'+超前角°\n (0~40) → M1_Adv_Cmd 换相超前角(A0=关;
+ *                                    满速生效随频率线性, 电流滞后补偿)
  */
 
 #include "Serial.h"
@@ -98,6 +101,8 @@ int Usart1_Rec_Cnt;
 float M1_Uq_Cmd = 0;    /* 'B'命令: 恒压覆盖V(0=无覆盖, 沿用旧变量名) */
 float M1_Spd_Cmd = 0;   /* 'V'命令: 开环油门-1~+1(发一次保持, V0停转) */
 float M1_Fmax_Cmd = 0;  /* 'F'命令: 满油门电频率Hz(0=用编译默认OL_F_MAX_ELEC) */
+float M1_Df_Cmd = 0;    /* 'D'命令: 电频率爬升率Hz/s(0=用编译默认OL_DF_MAX) */
+float M1_Adv_Cmd = 0;   /* 'A'命令: 换相超前角°(0=用编译默认OL_ADV_DEG=关) */
 
 char str[16];
 char num[12];
@@ -139,7 +144,7 @@ void USART2_IRQHandler(void)                //串口2中断服务程序
 		{
 			char cmd = str[start];
 			char tail = str[Usart1_Rec_Cnt-1];
-			if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f') && (tail == '\n' || tail == '\r'))
+			if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f' || cmd == 'D' || cmd == 'd' || cmd == 'A' || cmd == 'a') && (tail == '\n' || tail == '\r'))
 			{
 				float cmd_val;
 				i = start + 1;
@@ -156,6 +161,8 @@ void USART2_IRQHandler(void)                //串口2中断服务程序
 				}
 				if (cmd == 'B' || cmd == 'b')      M1_Uq_Cmd = cmd_val;    /* 恒压覆盖V(0=回压频曲线) */
 				else if (cmd == 'F' || cmd == 'f') M1_Fmax_Cmd = cmd_val;  /* 满油门电频率Hz(0=回编译默认) */
+				else if (cmd == 'D' || cmd == 'd') M1_Df_Cmd = cmd_val;    /* 电频率爬升率Hz/s(0=回编译默认) */
+				else if (cmd == 'A' || cmd == 'a') M1_Adv_Cmd = cmd_val;  /* 换相超前角°(0=关) */
 				else                               M1_Spd_Cmd = cmd_val;   /* 开环油门-1~+1(0=停) */
 				Serial_SendString(str);
 			}
