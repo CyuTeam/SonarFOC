@@ -262,18 +262,17 @@ void GainStore_Service(void)
      ≈11.4V→2A过流失步, ests全乱; 带不动真根因=物理母线偏低, 已修22V+同步)。
      重测M1_zero_elc_Angle——重装动过磁铁/编码器后零位作废, 本命令就地重标,
      不再需要'gc清记录+烧CONST=0版重校'的旧流程(旧流程已废)。
-   阶段1 Kp: 用户手调规程程序化(定案见记忆hand-tune-pid-procedure):
+   阶段1 Kp: 手调规程程序化(定案见记忆hand-tune-pid-procedure):
    阶段1 Kp: Kp=Ki=0起步, Kp×1.35阶梯递增, 每档从静止爬坡到工作转速,
      判据=正向净走5整圈(20480count)期间无停滞(|rpm|<1持续200ms=kick锁死判据)。
      5圈而非单圈: 11-27实测现值Kp0.03能稳转一圈数圈后停滞--单圈会放行坏Kp(用户定案5圈)。
-   阶段2 Ki(11-27晚二修, 连续活调): 阶段1过档后不停机旋着交棒, Ki在运行中
-     直接换(同手调姿势, 免"每档制动重启=反复采起步暂态"), 每档洗牌期
-     (首档10s/档间8s, Ki换后integ重建)才按CSV节拍(12.5Hz=80ms)采10个
-     M1_Spd_rpm, 判据=cnt∈[4,6](用户"10个数≈5个≥目标", 等于或超过都算)。
-     !!散布只打印不设门: 一版自加的"极差≤5rpm"门在5rpm黏滑下10样本极差
-     恒10~22rpm, 全档被拒+二分被困死在Ki~0.004(真实区在0.1+量级)直接FAIL,
-     用户规程本无此判据, 人眼分收敛/摆由打印的样本序列自证, 已删!!
-     cnt<4或停滞=升Ki(×2, 有上界括号则几何二分); cnt>6=过冲降Ki。
+   阶段2 Ki(12-11三修, 圈基判据; 11-27晚二修引入连续活调): 阶段1过档后
+     不停机旋着交棒, Ki在运行中直接换(同手调姿势, 免"每档制动重启=反复采
+     起步暂态")。每档判据(用户12-11定案): 10rpm下连转10整圈(=1min), 前2圈
+     =洗档(integ重建暂态)不计, 第3圈起每圈平均转速(=60s/该圈净走4096count
+     耗时, 反向溜车计入耗时->平均如实)都须落在目标±GT_KI_REV_TOL, 8圈全过
+     =该档收工; 任一圈出带当场剪断该档(全过门下首败圈已定局, 以免转完10圈
+     白等40~90s)。
    基线: M1_Fric_En必须=0(kick会替Kp破摩=掩蔽停滞判据, F0回退对照态), FF用
    当前RAM值(Kp只需扛FF盖不住的残余, 存库的Kp-FF对自洽), 只正向。
    配套: 11-27晚PI的"条件积分冻结"试验已回退为原钳位累积(冻结在超速侧不
@@ -283,8 +282,9 @@ void GainStore_Service(void)
    阶段3 阶跃体检+精调(2026-11-30, 用户四判据程序化, 详见阶段3代码块头注):
    Ki档成功后旋着交棒, 10→15→10rpm阶跃测上升/超调/下冲/稳态均值/摆动频率,
    保守精调Ki+Kp×1.35边际试探, 摆动指标只打印绝不动增益(黏滑幅值混淆史)。
-   期限: 整段阻塞~3-9min(Kp每败档~5s快败/过档~40-90s(10rpm下爬坡6.3s+5圈30s起)
-   +Ki约8档×~9s+阶段3体检2~5周期×11s), zp同款"ISR置标志+主循环消费",
+   期限: 整段阻塞~4-20min(Kp每败档~5s快败/过档~40-90s(10rpm下爬坡6.3s+5圈30s起)
+   +Ki败档~3圈20-40s/过档10圈60-100s×~3-10档+阶段3体检2~5周期×11s),
+   zp同款"ISR置标志+主循环消费",
    试跑循环节拍=TIM2_Flag(与fi/主环同源)。 */
 #define GT_SPD_RPM        10.0f    /* 整定目标=工作转速(11-28 5->10rpm): 破摩Kp门槛=(静摩-FF)/此值,
                                       err翻倍→门槛减半, 起点/起步窗/钳位点评注联动改 */
@@ -307,18 +307,22 @@ void GainStore_Service(void)
 #define GT_KP_MAX         1.0f     /* 封顶=Flash护栏GS_KP_MAX(11-28四修0.3->1.0, 重装摩擦大留高档位)。
                                       !!err=10rpm下Kp≥(Iq限幅1.5-FF0.13)/10≈0.14后输出已钳位, 0.14~1.0
                                       档实际同力(多扫的只是饱和区), 加力的真杠杆=IQ_LIMIT_BENCH(1.2->1.5)!! */
-#define GT_KI_START       0.005f   /* ×2阶梯: 0.005->0.01->0.02->0.04->0.08->0.16->0.32->0.5
-                                      覆盖用户手调的0.1+量级(一版0.002×1.5+二分被困低位=FAIL教训) */
+#define GT_KI_START       0.005f   /* ×2阶梯: 0.005->0.01->0.02->0.04->0.08->0.16->0.32->0.5 */
 #define GT_KI_MULT        2.0f
 #define GT_KI_MAX         0.5f     /* =Flash护栏GS_KI_MAX(11-28四修0.3->0.5) */
 #define GT_KI_MIN         1e-4f
-#define GT_WASH_FIRST_S   10.0f    /* 首档洗牌: 阶段2起步+首个Ki生效后的暂态冲刷窗 */
-#define GT_WASH_S         8.0f     /* 档间洗牌: 活换Ki后integ重建窗 */
-#define GT_SWEEP_TMO_S    240.0f   /* 阶段2总超时 */
-#define GT_SAMPLE_N       10
-#define GT_SAMPLE_ITV_S   0.08f    /* CSV节拍12.5Hz(2026-10-22超时实测标定) */
-#define GT_CNT_LO         4        /* 达标计数窗[4,6]=用户"5个左右≥目标" */
-#define GT_CNT_HI         6
+#define GT_KI_REVS        10      /* Ki每档判据圈数: 10rpm下连转10圈
+                                      =1min, 第3圈起每圈平均转速达标才算过; 前2圈
+                                      洗牌不计(见GT_KI_REV_SKIP) */
+#define GT_KI_REV_SKIP    2       /* 洗牌圈数(替代原10s/8s时间洗牌窗: 2圈@10rpm≈12s
+                                      ≥原窗, Ki活换后integ重建暂态冲刷) */
+#define GT_KI_REV_TOL     2.0f    /* 每圈平均转速达标带rpm(|rev_rpm-10|≤2): 与阶段3
+                                      稳态均值门GT_VFY_MEAN_LIM同宽(黏滑偏置是真
+                                      物理); 圈平均≈6s低通, 2~3Hz摆锤整圈抹平 */
+#define GT_KI_LOCK_S      2.0f    /* 真锁死早断s: stall≥0.2s只记不打断(P+FF可再破摩
+                                      接着跑), 连续2s仍停=锁死, 剪掉剩圈升Ki重试 */
+#define GT_SWEEP_TMO_S    900.0f  /* 阶段2总超时(圈基后每档变长: 败档~3圈20-40s/过档
+                                      10圈60-100s, 阶梯+二分最坏~10档) */
 #define GT_TRIES_MAX      20      /* Kp阶梯0.003×1.35^19≈0.90触顶需20档(11-28随起点联动, 恰满配额;
                                       0.14后早已同力, 0.90与1.0封顶无物理差别) */
 
@@ -429,87 +433,99 @@ static uint8_t gt_run_kp(float *turns)
 	return status;
 }
 
-/* 阶段2: Ki连续活调(不停机换Ki)。每档: 活设Ki(不清积分, 同手调姿势, 洗牌期
-   integ自重建)->洗牌->采10样本->cnt三分类。返回1=成功(*p_ki), 0=失败(*p_ki=末试值) */
+/* 阶段2: Ki连续活调(不停机换Ki)。每档: 活设Ki(不清积分, 同手调姿势, 前2圈
+   洗牌integ自重建)->第3圈起逐圈判平均转速(60s/该圈净走4096count耗时),
+   全部落目标±GT_KI_REV_TOL=收工。返回1=成功(*p_ki), 0=失败(*p_ki=末试值) */
 static uint8_t gt_ki_sweep(float *p_ki)
 {
 	static char line[160];
-	static float smp[GT_SAMPLE_N];
+	static float rev[GT_KI_REVS];          /* 逐圈平均rpm(只打印, 人眼判收敛/摆) */
 	float ki = GT_KI_START, ki_lo = 0.0f, ki_hi = 0.0f, next;
-	float dt, stall_t = 0.0f, samp_t = 0.0f, t_seg = 0.0f, wash_s;
-	float vmin, vmax, spread;
-	int i, n_smp = 0, n_ok, len, seg;
-	uint8_t in_sample, stall_hit;
+	float dt, stall_t = 0.0f, t_rev = 0.0f;
+	int i, n_rev = 0, n_j = 0, fail_rev = 0, fail_hi = 0, len, seg;
+	int32_t prog = 0, d;
+	uint16_t cnt_last;
+	uint8_t stall_hit, lock_hit, done;
 
-	gt_t = 0.0f;                    /* 阶段2时钟重置: 打印t列=采样时刻可查 */
+	gt_t = 0.0f;                    /* 阶段2时钟重置: 打印t列=阶段累计可查 */
 	gt_ramped = GT_SPD_RPM;         /* 旋着交棒: 斜坡目标直接=工作转速 */
 
 	for (seg = 0; seg < GT_TRIES_MAX; seg++)
 	{
-		M1_SPD_PI.Ki = ki;          /* 活调: 不清积分, 洗牌期让integ重建 */
-		t_seg = 0.0f; stall_t = 0.0f; samp_t = 0.0f;
-		n_smp = 0; in_sample = 0; stall_hit = 0;
-		wash_s = (seg == 0) ? GT_WASH_FIRST_S : GT_WASH_S;
+		M1_SPD_PI.Ki = ki;          /* 活调: 不清积分, 前2圈洗牌让integ重建 */
+		t_rev = 0.0f; stall_t = 0.0f; prog = 0;
+		n_rev = 0; n_j = 0; fail_rev = 0; fail_hi = 0;
+		stall_hit = 0; lock_hit = 0; done = 0;
+		cnt_last = M1_count;
 
 		while (1)
 		{
 			if (!gt_tick(&dt)) continue;
-			t_seg += dt;
+			t_rev += dt;
 
-			/* 停滞监测(全程): ≥200ms静止=该档失败信号; 不abort运行(P+FF会再
-			   破摩接着跑, 升Ki重试) */
+			/* 净圈进度: 每拍差分显式折±2048回绕(4096模)带符号累加(同gt_run_kp,
+			   !!int16强转=65536模在此等于没折, 见其注), 反向溜车扣进度->
+			   进圈耗时如实反映净平均转速 */
+			d = (int32_t)M1_count - (int32_t)cnt_last;
+			if (d > 2048)       d -= 4096;
+			else if (d < -2048) d += 4096;
+			cnt_last = M1_count;
+			prog += d;
+
+			/* 停滞: ≥0.2s只记不打断(P+FF可再破摩接着跑, 短暂粘滞本就被
+			   圈平均吸收); 连续GT_KI_LOCK_S=真锁死, 剪掉剩圈免空等到超时 */
 			if (fabsf(M1_Spd_rpm) < GT_STALL_RPM) stall_t += dt;
-			else stall_t = 0.0f;
-			if (stall_t >= GT_STALL_S) stall_hit = 1;
+			else                                   stall_t = 0.0f;
+			if (!stall_hit && stall_t >= GT_STALL_S) stall_hit = 1;
+			if (stall_t >= GT_KI_LOCK_S) { lock_hit = 1; break; }
 
-			if (!in_sample)
+			/* 进圈沿: 净走满4096count=1圈; 第3圈起才判, 任一圈出带当场
+			   剪断(全过门下首败圈已定局, 免转完10圈白等40~90s) */
+			if (prog >= (int32_t)(n_rev + 1) * 4096)
 			{
-				if (t_seg >= wash_s) { in_sample = 1; samp_t = 0.0f; }
-			}
-			else
-			{
-				samp_t += dt;
-				if (samp_t >= GT_SAMPLE_ITV_S)
+				n_rev++;
+				if (n_rev > GT_KI_REV_SKIP)
 				{
-					samp_t = 0.0f;
-					smp[n_smp] = M1_Spd_rpm;
-					if (++n_smp >= GT_SAMPLE_N) break;
+					rev[n_j++] = 60.0f / t_rev;
+					if (rev[n_j - 1] < GT_SPD_RPM - GT_KI_REV_TOL)
+					{ fail_rev = n_rev; fail_hi = 0; }
+					else if (rev[n_j - 1] > GT_SPD_RPM + GT_KI_REV_TOL)
+					{ fail_rev = n_rev; fail_hi = 1; }
 				}
+				t_rev = 0.0f;
+				if (fail_rev || n_rev >= GT_KI_REVS) { done = 1; break; }
 			}
-			if (gt_t >= GT_SWEEP_TMO_S) break;   /* 总超时: 按已采样本处置 */
+			if (gt_t >= GT_SWEEP_TMO_S) break;   /* 总超时: 按已完成圈处置 */
 		}
 
-		n_ok = 0; vmin = vmax = smp[0];
-		for (i = 0; i < n_smp; i++)
 		{
-			if (smp[i] >= GT_SPD_RPM) n_ok++;      /* 等于或超过目标都算达标 */
-			if (smp[i] < vmin) vmin = smp[i];
-			if (smp[i] > vmax) vmax = smp[i];
+			char tag[12];
+			if (done && !fail_rev) sprintf(tag, "PASS10");
+			else if (fail_rev)     sprintf(tag, "FAIL%s@%d", fail_hi ? "hi" : "lo", fail_rev);
+			else if (lock_hit)     sprintf(tag, "LOCK");
+			else                   sprintf(tag, "TMO");
+			len = sprintf(line, "# gt: Ki=%.4f t=%.0fs rev=%d %s |",
+			              (double)ki, (double)gt_t, n_rev, tag);
 		}
-		spread = vmax - vmin;
-		len = sprintf(line, "# gt: Ki=%.4f t=%.0fs cnt=%d/10 spr=%.1f |",
-		              (double)ki, (double)gt_t, n_ok, (double)spread);
-		for (i = 0; i < n_smp && len < 128; i++)
-			len += sprintf(line + len, " %.1f", (double)smp[i]);
-		len += sprintf(line + len, "%s%s\n",
-		               stall_hit ? " (stall)" : "",
-		               (n_smp < GT_SAMPLE_N) ? " (tmo)" : "");
+		for (i = 0; i < n_j && len < 128; i++)
+			len += sprintf(line + len, " %.1f", (double)rev[i]);
+		len += sprintf(line + len, "%s\n", stall_hit ? " (stall)" : "");
 		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 
-		if (n_smp < GT_SAMPLE_N) { *p_ki = ki; return 0; }  /* 总超时: 样本不满, 撤 */
+		if (done && !fail_rev)
+		{ *p_ki = ki; return 1; }                            /* 判定8圈全过: 收工 */
 
-		if (!stall_hit && n_ok >= GT_CNT_LO && n_ok <= GT_CNT_HI)
-		{ *p_ki = ki; return 1; }                            /* ≈5/10达标: 收工 */
+		if (!done && !fail_rev) { *p_ki = ki; return 0; }    /* 总超时圈不满: 撤 */
 
-		if (n_ok < GT_CNT_LO || stall_hit)
-		{   /* 欠速/停摆: 升Ki */
+		if (!fail_hi)
+		{   /* 欠速/锁死(首败圈低于带): 升Ki */
 			if (ki >= GT_KI_MAX) { *p_ki = ki; return 0; }  /* 顶格仍欠: FF/摩擦失配 */
 			ki_lo = ki;
 			next = (ki_hi > 0.0f) ? sqrtf(ki_lo * ki_hi) : ki * GT_KI_MULT;
 			if (next > GT_KI_MAX) next = GT_KI_MAX;
 		}
 		else
-		{   /* 过冲(cnt>6): 降Ki */
+		{   /* 过速(首败圈高于带): 降Ki */
 			ki_hi = ki;
 			next = (ki_lo > 0.0f) ? sqrtf(ki_lo * ki_hi) : ki * 0.6f;
 			if (next < GT_KI_MIN) { *p_ki = ki; return 0; }
@@ -981,7 +997,7 @@ void GainTune_Service(void)
 	else
 	{
 		gt_arm(kp0, ki0);               /* 恢复入口前值 */
-		len = sprintf(line, "# gt: FAIL Ki -- Kp=%.4f found, last Ki=%.4f; cnt always<4 = FF short of friction, cnt always>6 = check mechanics\n",
+		len = sprintf(line, "# gt: FAIL Ki -- Kp=%.4f found, last Ki=%.4f; always FAILlo/LOCK = FF short of friction, always FAILhi = check mechanics\n",
 		              (double)kp, (double)ki);
 		Serial_SendFrameBuf((uint8_t *)line, (uint16_t)len);
 	}

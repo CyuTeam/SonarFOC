@@ -100,7 +100,7 @@ Uq,Iq_raw,count,spd,iqcmd,Ia,Ib,Ic
 | `# fi: queued, ~15s sweep 5/10/15/20rpm both ways` | fi 已受理 |
 | `# gs: queued, save live Kp/Ki/FF (~0.4s, motor brakes)` | gs 已受理，电机制动后写 Flash |
 | `# gc: queued, erase record (code defaults on next boot)` | gc 已受理 |
-| `# gt: queued, Kp(5turns)+Ki(10 samples)+step-verify, ~3-9min` | gt 已受理 |
+| `# gt: queued, Kp(5turns)+Ki(10 turns)+step-verify, ~4-20min` | gt 已受理 |
 | `<收到的命令原文>` | B/V 命令回显 |
 | `# fric=1 learn+kick ON` / `# fric=0 ROLLBACK const-FF no-kick` | F1/F0 切换结果 |
 | `Input format error` | 无法解析的命令 |
@@ -156,17 +156,18 @@ Uq,Iq_raw,count,spd,iqcmd,Ia,Ib,Ic
 **阶段2 Ki 连续活调（每档一行，旋着换 Ki 不停机）**
 
 ```
-# gt: Ki=<k> t=<s>s cnt=<n>/10 spr=<s> | <10个速度采样值> [ (stall)] [ (tmo)]
+# gt: Ki=<k> t=<s>s rev=<n> <TAG> | <第3圈起每圈平均转速rpm> [ (stall)]
 ```
 
-- `cnt` = 10 个采样中 ≥ 目标 10rpm 的个数；**cnt∈[4,6] 即该档收工**
-- `t` = 阶段2累计时刻(s)，`spr` = 10 样本极差(rpm)，`|` 后为采样序列（人眼判收敛/摆）
-- `(stall)` = 该档期间发生过停滞；`(tmo)` = 总超时采样不满
+- 判据（12-11 定案）：10rpm 下连转 **10 整圈(≈1min)**，前 2 圈洗牌不计，**第 3 圈起每圈平均转速都须落在 10±2rpm**，8 圈全过即该档收工；任一圈出带当场剪断该档
+- `TAG`：`PASS10`=10 圈全过；`FAILlo@<n>`/`FAILhi@<n>`=第 n 圈圈平均低于/高于带（首败圈号）；`LOCK`=锁死早断（停滞连续≥2s）；`TMO`=总超时圈不满
+- `rev`=该档已完成圈数，`|` 后为逐圈平均转速序列（人眼判收敛/摆）
+- `(stall)` = 该档期间发生过 ≥0.2s 停滞但已恢复（短暂粘滞已被圈平均吸收，只记录）
 - Ki 从 0.005 ×2 递增，几何二分收敛；全程 FAIL 时：
 
 | 打印行 | 判读 |
 |---|---|
-| `# gt: FAIL Ki -- Kp=<k> found, last Ki=<k>; cnt always<4 = FF short of friction, cnt always>6 = check mechanics` | cnt 恒<4=FF欠摩擦（加FF）；恒>6=查机械 |
+| `# gt: FAIL Ki -- Kp=<k> found, last Ki=<k>; always FAILlo/LOCK = FF short of friction, always FAILhi = check mechanics` | 恒 FAILlo/LOCK=FF欠摩擦（加FF）；恒 FAILhi=查机械 |
 
 **阶段3 阶跃体检+精调（10→15→10rpm 阶跃，每周期一行 vfy）**
 
@@ -241,16 +242,16 @@ Kp 边际试探（仅精调 PASS 后）：
 ## 5. 典型时序示例（重装后完整 gt 一轮）
 
 ```
-A5 "# gt: queued, Kp(5turns)+Ki(10 samples)+step-verify, ~3-9min\n" 5A
+A5 "# gt: queued, Kp(5turns)+Ki(10 turns)+step-verify, ~4-20min\n" 5A
 A5 "# gt: start tgt=10rpm FF=0.130 dir=+ : zero-cal 5V, Kp 0.003-1.00 (Iq cap 1.5A), Ki live-sweep\n" 5A
 A5 "# gt: zero calibrating 5V, motor steps (~4s)\n" 5A
 A5 "# zero v3: ests=-3/-5/3 zero=131.0 deg @5V\n" 5A
 A5 "# gt: Kp=0.0030 -> 0.0 turns STALL\n" 5A
 A5 "# gt: Kp=0.0041 -> 0.0 turns STALL\n" 5A
 A5 "# gt: Kp=0.0055 -> 5.0 turns PASS\n" 5A
-A5 "# gt: Ki=0.0050 t=18s cnt=2/10 spr=12.4 | 6.2 5.8 6.5 4.9 5.2 6.0 4.8 5.5 6.3 5.1\n" 5A
-A5 "# gt: Ki=0.0100 t=27s cnt=3/10 spr=9.8 | 7.1 8.2 6.8 9.0 7.5 8.4 6.9 7.8 8.8 7.2\n" 5A
-A5 "# gt: Ki=0.0200 t=36s cnt=5/10 spr=4.2 | 9.8 10.2 9.6 10.5 9.9 10.1 9.7 10.3 10.0 9.8\n" 5A
+A5 "# gt: Ki=0.0050 t=31s rev=3 FAILlo@3 | 6.2\n" 5A
+A5 "# gt: Ki=0.0100 t=56s rev=3 FAILlo@3 | 7.4\n" 5A
+A5 "# gt: Ki=0.0200 t=118s rev=10 PASS10 | 9.8 10.2 9.6 10.5 9.9 10.1 9.7 10.3\n" 5A
 A5 "# gt: p3 step=+/-5rpm gates mE<=2.0 OSu<=3.0 OSd<=3.0 tick=338us (11s/cyc)\n" 5A
 A5 "# gt: vfy1 Ki=0.0200 mE=-0.6 OSu=1.2 OSd=0.8 rt=0.4 st=0.9 p2p=2.1 w=1.5Hz PASS\n" 5A
 A5 "# gt: probe Kp=0.0074 p2p=2.4(+0.3) ADOPT\n" 5A
