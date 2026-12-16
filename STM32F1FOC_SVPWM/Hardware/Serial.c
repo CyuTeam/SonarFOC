@@ -13,6 +13,7 @@ uint32_t DMA_Rece_Buf1[100] = {0};
 
 /* 丢控保护计数器: TIM2主循环递增, 串口ISR归零 */
 volatile uint16_t Serial_Timeout_Cnt = 0;
+volatile uint16_t Serial_RX_Lines = 0;   /* 收到的非空行计数(12-14): gt运行期间任意行=用户中止请求 */
 
 /* TX非阻塞发送缓冲 */
 static uint8_t *TX_Buf;
@@ -102,6 +103,7 @@ void MYDMA1_Enable(DMA_Channel_TypeDef*DMA_CHx)
 int Usart1_Rec_Cnt;
 float M1_Uq_Cmd = 0; /* 串口接收的M1目标Iq电流(A, 默认0=上电静止; 沿用旧变量名) */
 float M1_Spd_Cmd = 0; /* 串口接收的M1目标转速(rpm, 默认0=上电静止; 正=机械count增方向) */
+volatile uint8_t M1_OL_Cmd = 0;   /* 12-14: V命令值21=开环转请求(与485速度值21同语义; MODE3旁路双环) */
 
 /* ---- 环扫声呐干湿端链路: 32字节定长帧, 多字节字段按小端, 干端0x01<->湿端本机0x02 ---- */
 volatile uint8_t  Sonar_Link_Alive = 0;
@@ -323,7 +325,14 @@ static void Sonar_HandleFrame(const uint8_t *f)
 		/* 干端发的是相对零位角(0~4095=0~360deg): +机械零位转回绝对count进位置环;
 		   &0xFFF兜住脏值。未标定zero=0时原样透传(与旧固件兼容) */
 		Sonar_TargetCnt = (uint16_t)((ang + M1_MechZero) & 0x0FFF);
-		Sonar_SpdCmd = (Sonar_Mode == 2) ? ((dir == 1) ? -(int16_t)rpm : (int16_t)rpm) : 0;
+		/* 12-14速度值语义(用户定案): 0=停转, 1~20=对应rpm, 21=开环转(Sonar_Mode=3:
+		   MODE3旁路双环矢量直出, MODE4姿势), 带外>21钳回顶档20; dir对21同样生效 */
+		if (Sonar_Mode == 2)
+		{
+			if (rpm == 21)     Sonar_Mode = 3;
+			else if (rpm > 21) rpm = 20;
+		}
+		Sonar_SpdCmd = (Sonar_Mode >= 2) ? ((dir == 1) ? -(int16_t)rpm : (int16_t)rpm) : 0;
 	}
 	else if (type == 0x01)             /* 下行回读: 请求字须为0x0001 */
 	{
@@ -396,6 +405,7 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 		else
 		{
 			char cmd = str[start];
+			Serial_RX_Lines++;             /* 12-14: gt阻塞期间任意非空行=中止信号(含再发gt) */
 			char tail = str[Usart1_Rec_Cnt-1];
 			if((cmd == 'z' || cmd == 'Z')
 			   && (start + 1 < Usart1_Rec_Cnt)          /* str为16B缓冲, 越界保护 */
@@ -448,13 +458,13 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				else if (sub == 't')
 				{
 					/* gt: 自动整定(2026-11-27, 手调规程程序化): Kp=Ki=0起步→Kp阶梯
-					   扫到5圈不停→Ki阶梯扫到10样本≈5个≥目标→阶段3阶跃体检精调
-					   (2026-11-30: 10→15→10rpm测超调/稳态误差, 保守修调Ki+
-					   Kp×1.35边际试探)→自动入库(含电零位)。只置标志——整段阻塞
-					   ~4-20min必须主循环上下文做, GainTune_Service(MODE3主循环)消费;
-					   期间电机反复正转+制动, 勿中途断电 */
+					   扫到圈数不停→Ki=Kp×3直算(12-12五修跳过扫描, GT_KI_CALC=0
+					   回退双门扫描)→阶段3阶跃体检精调(2026-11-30: 10→15→10rpm测
+					   超调/稳态误差, 保守修调Ki+Kp×1.35边际试探)→自动入库(含电零位)。
+					   只置标志——整段阻塞~2-6min(回退扫描~4-20min)必须主循环上下文做,
+					   GainTune_Service(MODE3主循环)消费; 期间电机反复正转+制动, 勿中途断电 */
 					M1_Gain_Tune_Req = 1;
-					Serial_SendFrameISR("# gt: queued, Kp(5turns)+Ki(10 turns)+step-verify, ~4-20min\n");
+					Serial_SendFrameISR("# gt: queued, Kp(10turns)+Ki calc+silky-raise+step-verify, ~2-7min\n");
 				}
 				else
 				{
@@ -488,7 +498,15 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 				else
 				{
 					if (cmd == 'B' || cmd == 'b') M1_Uq_Cmd = cmd_val;    /* 电流模式: 目标Iq(A) */
-					else                          M1_Spd_Cmd = cmd_val;   /* 速度模式: 目标转速(rpm) */
+					else
+					{   /* 速度模式: 12-14值语义与485速度值一致(用户定案)——0=停转,
+					       1~20=对应rpm, 21=开环转(M1_OL_Cmd→MODE3旁路双环矢量直出,
+					       V-21反向), |>21|钳回±20保号 */
+						if (cmd_val > 21.0f)       cmd_val = 20.0f;
+						else if (cmd_val < -21.0f) cmd_val = -20.0f;
+						M1_OL_Cmd  = (cmd_val > 20.5f || cmd_val < -20.5f) ? 1 : 0;
+						M1_Spd_Cmd = cmd_val;
+					}
 					Serial_SendFrameISR(str);   /* 命令回显(收到的原始文本帧化) */
 				}
 			}

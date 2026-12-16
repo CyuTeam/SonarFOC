@@ -17,7 +17,14 @@
 extern uint16_t M1_count;   /* AS5600原始count(位置模式用) */
 
 /* M1电机参数区(换电机只改这里), 电流环增益按Kp=L·ωc/Ki=R·ωc自动计算 */
-int M1_PP = 7, M1_DIR = 1;        /* 极对数; 方向: -1为旧电机定案值, 新电机MODE1待判(锁死则换+1) */
+int M1_PP = 7, M1_DIR = 1;        /* 极对数; 方向(12-14新套件第三次定案+1): 现接线(用户对调过相线后)
+                                      实测cnt=3020/3213/3407步进+193/+194=原始电角随命令同向→D=+1,
+                                      预测ests≈-31/-33/-33。沿革(双翻对消二次教训): 新套件原接线raw反向
+                                      (cnt步进-191/-195, D=+1镜像)→改D=-1同期用户又对调相线→raw翻正向,
+                                      乘积不变仍镜像(两轮ests逐位同值-148/-25/95即签名)。
+                                      !!铁律: D/相线/磁钢一次只动一个, 动过接线必须重跑gt验指纹
+                                      (±195/<10°=过; ests递增+120/步=镜像翻一号; 乱步距=查母线)。
+                                      转向反用负目标命令, 勿再翻D(翻必重校零位) */
 float M1_RS = 5.6f;                /* 相电阻Ω(11-16新电机MODE2闭环重放拟合5.60, 残差贴噪底; 区间5.1~6.1, 含逆变等效压降) */
 float M1_LS = 0.0021f;             /* 相电感H(同轮拟合2.10mH, 区间1.7~2.6; 旧电机4mH的一半, Kp随之降) */
 float M1_CUR_BW = 800.0f;          /* 电流环带宽rad/s */
@@ -25,7 +32,8 @@ float M1_CUR_BW = 800.0f;          /* 电流环带宽rad/s */
 /* 速度环参数(现场整定), 铁律: Ki≤Kp/(2·Tf) */
 float M1_SPD_KP = 0.0f;          
 float M1_SPD_KI = 0.0f; 
-float M1_SPD_TF = 0.008f;           /* 测速LPF时间常数s(链v2: 窗7.8ms+Tf8ms, 总滞后25→14ms) */
+float M1_SPD_TF = 0.008f;           /* (退役12-15)旧测速LPF时间常数: 测速已改α-β观测器(DFOC.c
+                                      SPD_OBS_BW_HZ接管噪声-滞后折中), 此值退出速度通路, 定义保留防悬空 */
 float M1_SPD_FF = 0.13f;          /* 0.13=实测运行摩擦带上沿, 盖Stribeck肩部; 0.11时低速肩欠喂复冻 */
 float M1_POS_KP = 0.05f;       /* 位置环P增益rpm/count(模式1: 100count误差->5rpm) */
 float M1_POS_RPMLIM = 30.0f;   /* 位置环输出限幅rpm */
@@ -325,10 +333,16 @@ int main(void)
    同时清斜坡/各级积分器; 命令非0自动恢复闭环。0=恢复原行为(闭环0速, 三相共模50%开关)。
    判定在命令层(文本M1_Spd_Cmd/声呐SpdCmd), 位置模式不触发——到位时目标转速≈0是闭环状态, 撤了就没保持力矩 */
 #define STOP0_PWM_OFF  1
+#define SONAR_OL_VOLTS 8.0f    /* 速度值21=开环转: 电压矢量V(=MODE4 OL_VOLTS, 台架已证可拖新电机) */
+#define SONAR_OL_VEL   5.0f    /* 速度值21=开环转: 矢量电角速度rad/s ≈8.2rpm@PP7(=MODE4 OL_VEL) */
 	uint8_t pwm_coast = 1;    /* 1=0速撤输出中(初值1: 上电目标0即静止); 恢复沿从此标志判 */
 	float spd_now = 0;        /* 斜坡限速后的实际目标(rpm) */
 	float spd_cmd_last = -9999.0f;   /* 上一拍命令目标(档位切换检测, 见下方停机协议) */
 	uint8_t gear_stop = 0;    /* 1=档位切换停机期: 强制无输出滑停, 转速<1rpm放行重爬 */
+	float sonar_ol_ang = 0.0f;  /* 声呐速度值21=开环转(12-14): 矢量电角rad, MODE4同款积分 */
+	uint32_t sonar_ol_ts = 0;   /* 上拍SysTick(OL角积分dt用) */
+	uint8_t  sonar_ol_pr = 0;   /* SysTick已prime */
+	uint8_t  sonar_ol_on = 0;   /* OL态沿: 入场角=转子当前电角(防励磁突跳, fi同姿势) */
 
 	while(1)
 	{
@@ -340,10 +354,15 @@ int main(void)
 		{
 			TIM2_Flag = 0;
 
+			/* 12-14: 开环转统一本拍标志——485速度值21(Sonar_Mode=3)与串口V21(M1_OL_Cmd)
+			   同语义; 声呐活时听声呐, 断链时听文本(与速度目标优先级同构) */
+			uint8_t ol_mode = Sonar_Link_Alive ? (uint8_t)(Sonar_Mode == 3) : M1_OL_Cmd;
+
 			/* 1. 立即输出上周期结果(Vd/Uq均来自电流环);
 			   0速撤输出中: 三相CCR恒0=零矢量(与DRV互锁同款), 绕过SVPWM不产生开关沿 */
 			if (pwm_coast) { M1_PWM_A(0); M1_PWM_B(0); M1_PWM_C(0); }
-			else           SetPhaseVoltage(vd_out, uq_out, angle_out);
+			else if (!ol_mode)   /* OL模式采集段已直出矢量, 不得回写闭环旧值(12-14) */
+				SetPhaseVoltage(vd_out, uq_out, angle_out);
 
 			/* 2. 丢控保护: 递增超时计数器(饱和), 串口ISR归零; SPD_TIMEOUT_TICKS=0时整体禁用 */
 			if (SPD_TIMEOUT_TICKS && Serial_Timeout_Cnt <= SPD_TIMEOUT_TICKS)
@@ -378,7 +397,7 @@ int main(void)
 			   干净停), 停稳<1rpm才放行→从0爬坡(kick破摩)。闭环制动在黏滑区仍会抽,
 			   无输出滑停最干净(同实测平滑的10→0→5路径);
 			   代价: 每次切档~4s(制动~1s+爬坡3.2s@1.58rpm/s), 遥测target列可见0→5爬坡 */
-			if (!(Sonar_Link_Alive && Sonar_Mode == 1)
+			if (!ol_mode && !(Sonar_Link_Alive && Sonar_Mode == 1)
 			    && (spd_target - spd_cmd_last > 1.0f || spd_cmd_last - spd_target > 1.0f)
 			    && fabsf(M1_Spd_rpm) > 1.0f)
 				gear_stop = 1;
@@ -392,7 +411,7 @@ int main(void)
 			/* 命令档自动辨识("即装即用", 2026-11-24): 首次收到某档速度命令且
 			   该档表空→先开环拖~2s测摩擦再热交接回闭环(不停机); 位置模式的
 			   逐拍变速目标不触发 */
-			if (!(Sonar_Link_Alive && Sonar_Mode == 1)
+			if (!ol_mode && !(Sonar_Link_Alive && Sonar_Mode == 1)
 			    && M1_Fric_AutoID_Hook(spd_target))
 				spd_now = spd_target;   /* 跳过斜坡: 免0.6s爬坡期拖出反向误差 */
 
@@ -431,13 +450,42 @@ int main(void)
 			/* 3. 采集+计算下周期: 电角度(1次I2C, 顺带刷新M1_count供速度环测速)
 			   → 电流(零矢量中心) → Id/Iq → 双电流环: Id环(目标0)出Vd,
 			   Iq环(目标=速度环输出的Iq命令)出Uq */
-			angle_out = M1_electricAngle();
-			GetPhaseCurrent(&Current_Sensor1);
-			cal_IdIq(Current_Sensor1.I_a, Current_Sensor1.I_b, angle_out, &M1_Id_raw, &M1_Iq_raw);
-			vd_out = M1_IdLoop();
-			uq_out = M1_IqLoop(M1_SpdLoop(spd_now));
-			M1_Uq = uq_out;                     /* 遥测: Iq环输出电压 */
-			M1_Vd = vd_out;
+			if (ol_mode)
+			{   /* 12-14速度值21=开环转(用户定案, 485/V命令同语义): 旁路速度/电流
+			       双环, MODE4同款矢量角积分直出(8V台架已证可拖/5rad/s电角≈8.2rpm@PP7);
+			       入场角=转子当前电角防励磁突跳, 负值(dir=1/V-21)取负=开环反转;
+			       编码器/电流照读只作遥测观测, M1_Uq标注开环电压; 退出(值0/断链)→
+			       0速撤PWM/换档滑停路径自然接管 */
+				uint32_t ts_now = SysTick->VAL;
+				if (sonar_ol_pr)
+				{
+					float dt = (float)((sonar_ol_ts - ts_now) & 0xFFFFFF) / 9.0f * 1e-6f;
+					if (dt > 1e-5f && dt < 1e-2f)
+						sonar_ol_ang += (((Sonar_Link_Alive ? (float)Sonar_SpdCmd : M1_Spd_Cmd) < 0.0f)
+						                 ? -SONAR_OL_VEL : SONAR_OL_VEL) * dt;
+				}
+				sonar_ol_ts = ts_now;
+				sonar_ol_pr = 1;
+				if (!sonar_ol_on) { sonar_ol_ang = M1_electricAngle(); sonar_ol_on = 1; }
+				SetPhaseVoltage(0.0f, SONAR_OL_VOLTS, sonar_ol_ang);
+				angle_out = M1_electricAngle();
+				GetPhaseCurrent(&Current_Sensor1);
+				cal_IdIq(Current_Sensor1.I_a, Current_Sensor1.I_b, angle_out, &M1_Id_raw, &M1_Iq_raw);
+				M1_Uq = SONAR_OL_VOLTS;     /* 遥测标注: 本拍=开环电压 */
+				M1_Vd = 0.0f;
+			}
+			else
+			{
+				sonar_ol_pr = 0;
+				sonar_ol_on = 0;
+				angle_out = M1_electricAngle();
+				GetPhaseCurrent(&Current_Sensor1);
+				cal_IdIq(Current_Sensor1.I_a, Current_Sensor1.I_b, angle_out, &M1_Id_raw, &M1_Iq_raw);
+				vd_out = M1_IdLoop();
+				uq_out = M1_IqLoop(M1_SpdLoop(spd_now));
+				M1_Uq = uq_out;                 /* 遥测: Iq环输出电压 */
+				M1_Vd = vd_out;
+			}
 
 #if SONAR_TX_TEST
 			/* USART3 TX自证(2026-11-06十): 纯阻塞连续发——逐字节轮询TXE+等TC, 完全绕开TXE中断链;

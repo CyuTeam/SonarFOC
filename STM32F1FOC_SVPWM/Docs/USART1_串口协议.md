@@ -13,7 +13,7 @@ USART1 上行流是**两类数据混流**，上位机按首字节区分：
 | 形态 | 首字节 | 格式 | 内容 |
 |---|---|---|---|
 | **调试帧** | `0xA5` | `A5` + ASCII 文本整行(含结尾`\n`) + `5A` | 所有 `#` 开头的调试/状态打印、命令 ack、DRV 故障事件 |
-| **CSV 遥测行** | 数字/`-`/`.` | 裸 ASCII，逗号分隔，`\n` 结尾，**无帧头帧尾** | 12.5Hz 周期遥测数据（VOFA+ 直读） |
+| **CSV 遥测行** | 数字/`-`/`.` | 裸 ASCII，逗号分隔，`\n` 结尾，**无帧头帧尾** | 25Hz 周期遥测数据（VOFA+ 直读；2026-12-15 由 12.5Hz 上调，一行 40ms） |
 
 ### 1.1 调试帧格式
 
@@ -47,7 +47,7 @@ USART1 上行流是**两类数据混流**，上位机按首字节区分：
 | 命令 | 功能 | 说明 |
 |---|---|---|
 | `B<电流>\n` | 设定目标 Iq 电流(A)，如 `B0.3` / `B-0.3` | 电流模式 |
-| `V<转速>\n` | 设定目标转速(rpm)，如 `V10` / `V-10` | 速度模式；正=机械 count 增方向 |
+| `V<转速>\n` | 设定目标转速(rpm)，如 `V10` / `V-10` | 速度模式；正=机械 count 增方向。**12-14 值语义与 485 速度值一致**：0=停转，1~20=对应 rpm，**21=开环转**（旁路速度/电流双环，8V 矢量 5rad/s 电角≈8.2rpm，`V-21`=反向），\|>21\|钳回 ±20 保号 |
 | `F1\n` / `F0\n` | 摩擦包开/关 | F1=学习+查表+kick；F0=回退常数FF无kick（对照测试） |
 | `zp\n` | 机械朝向零位标定+入库 | 整程阻塞~1s，期间手扶探头静止 |
 | `fi\n` | 开环摩擦自辨识（已停用，留作底板） | 阻塞~15s |
@@ -58,7 +58,7 @@ USART1 上行流是**两类数据混流**，上位机按首字节区分：
 
 ---
 
-## 3. CSV 遥测行（12.5Hz，一行 80ms，裸文本）
+## 3. CSV 遥测行（25Hz，一行 40ms，裸文本；2026-12-15 由 12.5Hz 上调——圆盘上位机逐样本印记角分辨率翻倍）
 
 ```
 Uq,Iq_raw,count,spd,iqcmd,Ia,Ib,Ic
@@ -75,7 +75,7 @@ Uq,Iq_raw,count,spd,iqcmd,Ia,Ib,Ic
 | 7 | A | Ib 相电流（零矢量中心实测） |
 | 8 | A | Ic 相电流（= −(Ia+Ib) 计算值） |
 
-判读：转动时相电流列呈带状点云（12.5Hz 对电频率欠采样，看包络不看形状）；静息时应贴 0，偏离=零飘。
+判读：转动时相电流列呈带状点云（25Hz 对电频率欠采样，看包络不看形状）；静息时应贴 0，偏离=零飘。
 
 ---
 
@@ -140,30 +140,46 @@ Uq,Iq_raw,count,spd,iqcmd,Ia,Ib,Ic
 
 | 打印行 | 含义 |
 |---|---|
-| `# gt: start tgt=10rpm FF=0.130 dir=+ : zero-cal 5V, Kp 0.003-1.00 (Iq cap 1.5A), Ki live-sweep` | 总起跑行（含本次整定的关键配置） |
+| `# gt: start tgt=10rpm FF=0.130 dir=+1 : zero-cal 5V, Kp 0.003-1.00 (Iq cap 1.5A), Ki=Kp*3.0+silky` | 总起跑行（含本次整定的关键配置；dir=运行时 M1_DIR 真值自报，烧没烧对一眼可辨） |
 | `# gt: zero calibrating 5V, motor steps (~4s)` | 三点对齐校准中，电机会步进 |
-| `# zero v3: ests=<a>/<b>/<c> zero=<z> deg @5V` | 校准结果（同 4.1） |
+| `# zero v3: ests=<a>/<b>/<c> zero=<z> deg @5V (spread <n>deg)` | 校准结果+三点环形互差（同 4.1） |
+| `# gt: ABORT zero-cal not credible (ests spread>10deg, rotor did not follow) -- check bus voltage/friction, nothing saved` | **12-12 起设门**：互差>10°=转子没跟上命令（拖不动/失步），zero 是废值直接中止不入库（此前"照跑靠 Kp 全 STALL 拦截"假设已被 12-12 飞转证伪）；查母线电压/机构摩擦 |
 
 **阶段1 Kp 扫描（每档一行，Kp 从 0.003 起 ×1.35 递增至 1.0 封顶）**
 
 | 打印行 | 含义/判读 |
 |---|---|
-| `# gt: Kp=<k> -> <n> turns PASS` | 该档匀速转满 5 圈无停滞 → 进入阶段2 |
+| `# gt: Kp=<k> -> <n> turns PASS` | 该档匀速转满圈数无停滞 → 进入阶段2 |
 | `# gt: Kp=<k> -> <n> turns STALL` | 停滞（\|rpm\|<1 持续 200ms），制动后试下一档 |
-| `# gt: Kp=<k> -> <n> turns TIMEOUT` | 120s 未满 5 圈（爬得慢） |
+| `# gt: Kp=<k> -> <n> turns TIMEOUT` | 120s 未满圈数（爬得慢） |
+| `# gt: Kp=<k> -> <n> turns SLOW` | **够快门（12-14 七修）**：圈数转满但耗时 >85s（平均 <7rpm）＝无 P 阻尼的蠕爬档，不算过，制动后升档重试（12-14 教训：Kp=0.003 蠕爬过 10 圈 → 后续 Ki 能转/不摆窗口为空，p2p 17rpm） |
+| `# gt: Kp=<k> -> <n> turns RUNAWAY` + `# gt: ABORT runaway -- zero/DIR wrong (see ests line), nothing saved` | **飞转/倒转门（12-12 新增）**：\|转速\|>60rpm 或净倒走半圈=零位/方向级错误，整段中止不升 Kp 重试 |
 | `# gt: FAIL no Kp passed 5 turns -- check zero/DIR/mechanics (top steps already at ~1.4A Iq ceiling)` | 全档失败：查零位/方向/机械/母线电压，不入库 |
 
-**阶段2 Ki 连续活调（每档一行，旋着换 Ki 不停机）**
+**阶段2 Ki（现行=12-14 直算+丝滑门递升）**
 
 ```
-# gt: Ki=<k> t=<s>s rev=<n> <TAG> | <第3圈起每圈平均转速rpm> [ (stall)]
+# gt: Ki calc Kp*3.0 = <k> (skip sweep, silky raise next)
+# gt: silky<n> Ki=<k> in=<ok>/<n> mE=<e> [<mn>..<mx>] <TAG>
 ```
 
-- 判据（12-11 定案）：10rpm 下连转 **10 整圈(≈1min)**，前 2 圈洗牌不计，**第 3 圈起每圈平均转速都须落在 10±2rpm**，8 圈全过即该档收工；任一圈出带当场剪断该档
-- `TAG`：`PASS10`=10 圈全过；`FAILlo@<n>`/`FAILhi@<n>`=第 n 圈圈平均低于/高于带（首败圈号）；`LOCK`=锁死早断（停滞连续≥2s）；`TMO`=总超时圈不满
-- `rev`=该档已完成圈数，`|` 后为逐圈平均转速序列（人眼判收敛/摆）
+- 12-12 直算（"先试效果"）：Kp 定案后 **Ki = Kp×3.0 直接活设**；12-14 六修追加**丝滑门递升**：10rpm 恒转每轮=WASH 3s 冲刷+测量窗 10s（≈10Hz 采样），**丝滑判据 = 窗内 |rpm−10|≤2rpm 的采样占比 ≥90%**（"转速基本都在目标转速左右"的程序化；占比门同时抓欠速出带与摆动出带）
+- 不丝滑且**欠速主导**（mE<0，dwell/黏滑欠喂指纹）→ **Ki×2 活设重测**（顶格 0.5 收手）；**过速/摆动型**（mE≥0）不振——升 Ki 只会更糟，保持现值交阶段3 精调（×0.7 降 Ki 路径）处置；轮上限 4（实际 Ki 先顶格）
+- `in=<ok>/<n>`=带内采样数/总数，`mE`=窗内误差均值 rpm（定升降向），`[<mn>..<mx>]`=窗内转速极值（人眼判摆幅）；`TAG`：`PASS`=丝滑收工；`RAISE -> <k2>`=欠速升档重测；`STOP(over/wobble) -> p3`=过速/摆型交阶段3；`CAPPED(under) -> p3`=顶格仍欠速（FF/摩擦失配嫌疑）；`RUNAWAY -- revert <k2>`=该档失稳回退最近稳值；`FAULT/FRIC -- keep`；`(stall)`=窗口因停滞提前断
+- 比值依据：PI 并行式（`integ+=Ki·Ts·err`）下 Ki 单位=Kp/s，比值=1/Ti；史实定案对 Ki/Kp≈2.7~3.3（Ti≈0.33s，与阶跃响应同量级）
+- 比值依据：PI 并行式（`integ+=Ki·Ts·err`）下 Ki 单位=Kp/s，比值=1/Ti；史实定案对 Ki/Kp≈2.7~3.3（Ti≈0.33s，与阶跃响应同量级）
+- **回退模式**（`GT_KI_CALC=0` 重编译）：恢复双门连续活调扫描，每档一行：
+
+```
+# gt: Ki=<k> t=<s>s rev=<n> <TAG> | <洗牌后每圈平均转速rpm> [ | cnt=<c>/10: <瞬时样本rpm>] [ (stall)]
+```
+
+- 回退判据（12-11 圈基定案 + 12-12 双门）：**双门 AND**——洗牌圈（前 5 圈，integ 重建不计）走完后先过 **cnt 窗**（旧判据回归：0.08s 间隔独立计时采 10 个瞬时转速、0.8s 窗，其中 ≥10rpm 的个数 cnt 须∈[4,6]），再过**圈平均门**（连转 15 圈，第 6 圈起每圈平均转速都须落在 10±0.5rpm）；任一门败当场剪断该档
+- 双门缘由（12-12 台架教训）：圈平均≈6s 低通会把秒级 dwell（时走时停慢走）抹平成带内平均——Ki=0.005 首档圈圈带内 PASS 而电机肉眼欠速；cnt 窗拿瞬时样本中位数定位中心速度，对此敏感，补圈平均盲区
+- `TAG`：`PASS15`=15 圈全过+cnt 带内；`FAILcnt-lo`/`FAILcnt-hi`=cnt 窗内 <4 / >6 个样本≥目标；`FAILlo@<n>`/`FAILhi@<n>`=第 n 圈圈平均低于/高于带（首败圈号）；`LOCK`=锁死早断（停滞连续≥2s）；`TMO`=总超时圈不满
+- `rev`=该档已完成圈数，`|` 后为逐圈平均转速序列（人眼判收敛/摆）；`cnt=<c>/10` 后为 0.8s 窗瞬时样本序列（采满 10 个才显示）
 - `(stall)` = 该档期间发生过 ≥0.2s 停滞但已恢复（短暂粘滞已被圈平均吸收，只记录）
-- Ki 从 0.005 ×2 递增，几何二分收敛；全程 FAIL 时：
+- 扫描模式 Ki 从 0.005 ×2 递增，几何二分收敛，升降向=首败门符号（cnt<4/FAILlo/LOCK=升，cnt>6/FAILhi=降）；扫描全程 FAIL 时：
 
 | 打印行 | 判读 |
 |---|---|
@@ -228,7 +244,7 @@ Kp 边际试探（仅精调 PASS 后）：
 | `# gt: ABORT drv-fault` | 驱动故障，未整定 |
 | `# gt: ABORT send 'F0' first (kick breaks stalls, masks the Kp test)` | 摩擦包开着，先发 `F0` |
 
-**gt 期间同时发裸 CSV**（12.5Hz）——阶跃跟随波形直接在 VOFA+ 里看。
+**gt 期间同时发裸 CSV**（25Hz；gt 判据全链独立计时，不数 CSV 行）——阶跃跟随波形直接在 VOFA+ 里看。
 
 ### 4.7 运行期事件
 
@@ -242,21 +258,25 @@ Kp 边际试探（仅精调 PASS 后）：
 ## 5. 典型时序示例（重装后完整 gt 一轮）
 
 ```
-A5 "# gt: queued, Kp(5turns)+Ki(10 turns)+step-verify, ~4-20min\n" 5A
-A5 "# gt: start tgt=10rpm FF=0.130 dir=+ : zero-cal 5V, Kp 0.003-1.00 (Iq cap 1.5A), Ki live-sweep\n" 5A
+A5 "# gt: queued, Kp(10turns)+Ki calc+silky-raise+step-verify, ~2-7min\n" 5A
+A5 "# gt: start tgt=10rpm FF=0.130 dir=+1 : zero-cal 5V, Kp 0.003-1.00 (Iq cap 1.5A), Ki=Kp*3.0+silky\n" 5A
 A5 "# gt: zero calibrating 5V, motor steps (~4s)\n" 5A
-A5 "# zero v3: ests=-3/-5/3 zero=131.0 deg @5V\n" 5A
+A5 "# zero pt0: cnt=1234->1236 est=-3->-3\n" 5A
+A5 "# zero pt1: cnt=1429->1431 est=-5->-4\n" 5A
+A5 "# zero pt2: cnt=1626->1624 est=3->3\n" 5A
+A5 "# zero v3: ests=-3/-5/3 zero=131.0 deg @5V (spread 2deg)\n" 5A
 A5 "# gt: Kp=0.0030 -> 0.0 turns STALL\n" 5A
 A5 "# gt: Kp=0.0041 -> 0.0 turns STALL\n" 5A
-A5 "# gt: Kp=0.0055 -> 5.0 turns PASS\n" 5A
-A5 "# gt: Ki=0.0050 t=31s rev=3 FAILlo@3 | 6.2\n" 5A
-A5 "# gt: Ki=0.0100 t=56s rev=3 FAILlo@3 | 7.4\n" 5A
-A5 "# gt: Ki=0.0200 t=118s rev=10 PASS10 | 9.8 10.2 9.6 10.5 9.9 10.1 9.7 10.3\n" 5A
+A5 "# gt: Kp=0.0055 -> 10.0 turns PASS\n" 5A
+A5 "# gt: Ki calc Kp*3.0 = 0.0165 (skip sweep, silky raise next)\n" 5A
+A5 "# gt: silky1 Ki=0.0165 in=71/100 mE=-1.20 [7.1..11.0] RAISE -> 0.0330\n" 5A
+A5 "# gt: silky2 Ki=0.0330 in=95/100 mE=-0.10 [9.0..11.2] PASS\n" 5A
 A5 "# gt: p3 step=+/-5rpm gates mE<=2.0 OSu<=3.0 OSd<=3.0 tick=338us (11s/cyc)\n" 5A
-A5 "# gt: vfy1 Ki=0.0200 mE=-0.6 OSu=1.2 OSd=0.8 rt=0.4 st=0.9 p2p=2.1 w=1.5Hz PASS\n" 5A
+A5 "# gt: vfy1 Ki=0.0330 mE=-0.6 OSu=1.2 OSd=0.8 rt=0.4 st=0.9 p2p=2.1 w=1.5Hz PASS\n" 5A
 A5 "# gt: probe Kp=0.0074 p2p=2.4(+0.3) ADOPT\n" 5A
-A5 "# gt: p3 done Kp=0.0074 Ki=0.0200 (2 cyc, 22s)\n" 5A
-A5 "# gt: SAVED Kp=0.0074 Ki=0.0200 FF=0.130 zero=131.0deg (boot reads this)\n" 5A
+A5 "# gt: p3 done Kp=0.0074 Ki=0.0330 (2 cyc, 22s)\n" 5A
+A5 "# gt: margin Kp*1.35 Ki*1.20 -> Kp=0.0100 Ki=0.0396\n" 5A
+A5 "# gt: SAVED Kp=0.0100 Ki=0.0396 FF=0.130 zero=131.0deg (boot reads this)\n" 5A
 ```
 
 （期间穿插裸 CSV 行：`3.12,0.31,2048,9.8,0.14,0.30,-0.15,-0.15` 样式）

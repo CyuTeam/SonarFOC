@@ -56,7 +56,7 @@ extern float M1_Vd;                             /* M1当前输出Vd(V, Id环输�
 extern struct PI_S M1_ID_PI;                    /* Id→0 闭环PI */
 extern struct PI_S M1_IQ_PI;                    /* Iq命令闭环PI */
 extern struct PI_S M1_SPD_PI;                   /* 速度→Iq命令级联闭环PI */
-extern float M1_Spd_rpm;                        /* M1机械转速rpm(差分+LPF, 遥测) */
+extern float M1_Spd_rpm;                        /* M1机械转速rpm(α-β观测器估计, 遥测) */
 extern float M1_Spd_IqCmd;                      /* 速度环输出Iq命令(A, 遥测) */
 extern float M1_FF_Learned;                     /* 摩擦自学习表当前档学习值A(0=空表回退常数FF) */
 extern float M1_Kick_Amp;                       /* 起动助攻kick当前叠加量A(速度环内更新) */
@@ -67,7 +67,7 @@ extern float M1_LS;                             /* M1相电感H(同上) */
 extern float M1_CUR_BW;                         /* 电流环带宽rad/s(同上) */
 extern float M1_SPD_KP;                         /* 速度环Kp A/rpm(同上, 现场整定) */
 extern float M1_SPD_KI;                         /* 速度环Ki A/(rpm·s)(同上) */
-extern float M1_SPD_TF;                         /* 测速LPF时间常数s(同上) */
+extern float M1_SPD_TF;                         /* (退役12-15)旧测速LPF时间常数s: 测速已改α-β观测器, 不参与速度环 */
 extern struct AS5600_Sensor Angle_Sensor1;      /* M1编码器实例 */
 extern struct Current_Sensor Current_Sensor1;   /* M1电流传感器实例 */
 
@@ -83,12 +83,12 @@ void cal_IdIq(float current_a, float current_b, float angle_el, float *p_id, flo
 void CurrentLoop_Init(void);                    /* 按R/L/ωc教科书式计算双电流环PI增益 */
 float M1_IdLoop(void);                          /* Id→0闭环一步, 返回Vd(输入M1_Id_raw) */
 float M1_IqLoop(float iq_ref);                  /* Iq闭环一步, 返回Uq(输入M1_Iq_raw) */
-float M1_SpdLoop(float spd_ref_rpm);            /* 速度闭环一步, 返回Iq命令(输入目标rpm, 分频~470Hz) */
+float M1_SpdLoop(float spd_ref_rpm);            /* 速度闭环一步, 返回Iq命令(输入目标rpm, 每控制拍执行) */
 void SpeedLoop_Init(void);                      /* 按main.c参数设定速度环PI(输出限幅=Iq限幅) */
 void M1_Fric_ID_Service(void);                  /* 开环摩擦自辨识: 4档(5/10/15/20rpm)×双向拖动测摩擦写RAM表(阻塞~15s) */
 uint8_t M1_Fric_AutoID_Hook(float spd_target);  /* 命令档自动辨识: 表空档首次命令→单点拖测~2s→热交接闭环(1=刚做过, 主循环跳斜坡) */
 void Check_Sensor(void);                        /* 三点对齐校准(默认5V对齐电压) */
-void Check_Sensor_Uq(float uq_align);           /* 同上, 对齐电压可配(gt重装用8V强拖, 2026-11-28) */
+float Check_Sensor_Uq(float uq_align);          /* 同上, 对齐电压可配; 返回三点环形互差deg(gt设门用, 12-12) */
 void FOC_Init(float power);
 float M1_electricAngle(void);
 

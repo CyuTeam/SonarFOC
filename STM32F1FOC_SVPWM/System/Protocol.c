@@ -13,10 +13,12 @@
  * @brief  发送M1遥测CSV行: Uq(V), Vd(V), Iq_raw(A), Id_raw(A), count(0~4095),
  *         spd(rpm), integ(A), iqcmd(A), target(rpm), fault(0/1),
  *         Ia, Ib, Ic(A, 相电流; Ia/Ib=零矢量中心实测, Ic=-(Ia+Ib)计算值;
- *         遥测12.5Hz对电频率欠采样→转动时呈带状点云非平滑正弦, 看包络不看形状;
+ *         遥测25Hz对电频率欠采样→转动时呈带状点云非平滑正弦, 看包络不看形状;
  *         静息时应贴0, 偏离=零飘漂移)
- * @note   调用频率=控制环(~3.75kHz), 内部300分频 → 实际~12.5Hz(一行80ms,
- *         2026-10-22由超时125行=10s实测标定, 勿按50Hz读时间轴);
+ * @note   调用频率=控制环(~3.75kHz), 内部150分频 → 实际~25Hz(一行40ms,
+ *         2026-12-15由300分频/12.5Hz上调——圆盘上位机逐样本印记的角分辨率
+ *         翻倍; 2026-10-22原300分频由超时125行=10s实测标定, 勿按50Hz读时间轴;
+ *         gt判据全链独立计时(gt_tick的dt), 不数CSV行, 上调无影响);
  *         判读: ①Id列应趋近0(Id闭环效果), Iq看电流波形与零飘
  *         ②spd列=速度环测速(差分+LPF), integ/iqcmd=速度环积分器与输出Iq命令
  *           (诊断: integ顶±1.2而电机不动→查电流/负载侧; integ小幅晃→反馈err被打回, 查spd列)
@@ -35,7 +37,7 @@ void SendDataPacket(void)
 	static char line[128];
 	int len;
 
-	if (++dbg_counter < 300) return;   /* 3750/300 ≈ 12.5Hz */
+	if (++dbg_counter < 150) return;   /* 3750/150 ≈ 25Hz(12-15由300上调: 圆盘上位机逐样本印记的角分辨率翻倍; 一行~45B*25Hz≈11kbps<<115200) */
 	dbg_counter = 0;
 
 #if SONAR_DEBUG_SELF

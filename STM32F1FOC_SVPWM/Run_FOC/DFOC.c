@@ -45,10 +45,10 @@ float IQ_LIMIT_BENCH = 1.5f;
 
 /* 速度环PI: 级联在Iq环外, 输出=Iq命令(A), 增益main.c现场整定 */
 struct PI_S M1_SPD_PI = {0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f};
-float M1_Spd_rpm = 0;                   /* M1机械转速rpm(LPF后, 遥测) */
+float M1_Spd_rpm = 0;                   /* M1机械转速rpm(α-β观测器估计, 遥测) */
 float M1_Spd_IqCmd = 0;                 /* 速度环输出Iq命令(A, 遥测; 方向已含M1_DIR折算) */
 
-extern float M1_SPD_KP, M1_SPD_KI, M1_SPD_TF;   /* 速度环参数, 定义在main.c */
+extern float M1_SPD_KP, M1_SPD_KI;      /* 速度环参数, 定义在main.c */
 extern float M1_SPD_FF;                         /* 静摩擦前馈电流A, 定义在main.c */
 
 extern int M1_PP , M1_DIR ;             /* M1极对数/方向, 定义在main.c */
@@ -383,6 +383,8 @@ void M1_Fric_ID_Service(void)
 	Serial_SendFrameBuf((uint8_t *)sline, (uint16_t)len);
 }
 
+static void M1_SpdObs_Seed(float rpm_seed);   /* 前向声明: 观测器重播种, 定义在M1_SpdLoop前 */
+
 /* ============ 命令档自动辨识钩("即装即用", 2026-11-24二) ============
    首次收到某档速度命令(该档表空且本上电未尝试)→先开环拖~2s测该档摩擦→
    热交接回闭环, 不停机: 速度环按"当前转速≈档速"预置(积分器清零重入,
@@ -416,59 +418,104 @@ uint8_t M1_Fric_AutoID_Hook(float spd_target)
 	iq0 = constrain(1.5f * fabsf(M1_SPD_FF), FI_IQ_MIN, FI_IQ_MAX);
 	fi_point(dir, a, FI_SETTLE0_S, &iq0, idx);
 
-	/* 热交接(成败都做: 种子转速≈档速, 偏差交给闭环数拍内收敛) */
+	/* 热交接(成败都做: 种子转速≈档速, 偏差交给闭环数拍内收敛; 12-15起观测器
+	   重播种——旧直写M1_Spd_rpm下一拍就被测速覆写, 种子形同虚设) */
 	M1_SPD_PI.integ = 0.0f;  M1_SPD_PI.primed = 0;
 	M1_Spd_IqCmd = 0.0f;
-	M1_Spd_rpm = (float)dir * a;
+	M1_SpdObs_Seed((float)dir * a);
 	return 1;
 }
 
-/* 速度环分频: 3分频执行(=987Hz@2.96kHz主环, PI节拍~1.01ms≈设计1kHz)。
-   !!2026-11-24 MODE2 ts_us列实测定案: 主循环~338µs/拍=2.96kHz, 不是15kHz!!
-   (TIM2确为15kHz, pwm.c 72M/(2*2400); 但循环体338µs跑不完67µs周期, TIM2_Flag
-   布尔合并每~5拍执行1次; MODE5注释337µs互证)。11-17"改15"的前提(主环15kHz)不成立:
-   div15实际=197Hz速度环——kick触发1.01s/包络253/507/761ms/判稳5.07s/测速窗40.5ms
-   全慢5倍, 反馈滞后~50ms→Kp高了在过期转速上刹车泵出2-3Hz摆锤(Uq/Vd双顶-8,
-   11-24 CSV), Kp低了无人接(0.0001锤死), 5rpm无可用水Kp。11-11摩擦包/kick正是
-   div3下整定的, 本值即回归。注: PI的Ts走SysTick实测dt自适应不受影响 */
+/* 速度环分频: 1=每控制拍执行(12-15测速改α-β观测器后定案): 观测器增益按实测
+   dt逐拍现算, 拍率不再牵制测速窗/滞后, 只影响噪声平均深度(越快越干净);
+   PI的Ts走SysTick实测dt自适应不受影响。历史存档: !!2026-11-24 MODE2 ts_us列
+   实测定案: 主循环~338µs/拍=2.96kHz, 不是15kHz!!(TIM2确为15kHz, pwm.c
+   72M/(2*2400); 但循环体338µs跑不完67µs周期, TIM2_Flag布尔合并每~5拍执行1次;
+   MODE5注释337µs互证)。11-17"改15"的前提(主环15kHz)不成立: div15实际=197Hz
+   速度环——反馈滞后~50ms→Kp高了在过期转速上刹车泵出2-3Hz摆锤(Uq/Vd双顶-8,
+   11-24 CSV), Kp低了无人接(0.0001锤死), 5rpm无可用水Kp。11-11摩擦包/kick
+   曾在div3下整定。 */
 #define SPD_DIV  1
 
-/* 测速滑窗长度(速度环节拍数): 差分窗=(N-1)×节拍; 9→7.8ms→量化1.9rpm/LSB(15rpm≈8LSB);
-   加长降量化但增滞后; 需求放宽到15rpm后允许缩窗, Kp天花板随之抬升 */
-#define SPD_WIN_TICKS  9
+/* ---- 测速: α-β跟踪观测器(2026-12-15, 代换"count滑窗差分+一阶LPF") ----
+   旧法三宗罪(5~10rpm匀速瓶颈): ①量化——~2.7ms差分窗内count差只有2~3个,
+   1count抖动=±2~5rpm台阶噪声; ②滞后——窗+LPF(旧M1_SPD_TF=8ms)串级总滞后
+   >10ms, Kp稍高就在过期转速上刹车泵出2-3Hz摆锤(11-24 CSV实录), Kp天花板
+   被反馈路径封死; ③fric判稳门(|err|<2rpm)被量化噪声反复击穿, 1s判稳凑不满。
+   新法: 位置二阶跟踪环(匀速观测器)——
+     预测 θ += ω·dt;  残差 r = wrap(θ测 − θ预);  校正 θ += α·r, ω += (β/dt)·r
+   连续域等效 s²+2ζωn·s+ωn²: 匀速输入速度估计稳态零滞后(平滑不靠滞后换),
+   量化噪声被环路积分摊薄(~2.96kHz拍/20Hz带宽下σ≈0.1rpm级, 旧法±2~5rpm),
+   加速暂态按ωn收敛(~30ms); α=2ζωn·dt−β, β=(ωn·dt)², 逐拍按实测dt现算,
+   节拍抖动自适应。
+   失连护栏(代换旧30000rpm/s瞬态限幅): dt越窗(阻塞服务/串口长占; 此窗内
+   α≤0.5, 离散稳定裕度成立)或|r|>64count(该拍物理不可能——>64count/拍
+   ≈4400rpm; 兼捕SysTick 1.86s回绕混过dt门的长间隙)→只重同步位置、保留
+   速度估计(间隙期间真实转速不会跳变)。 */
+#define SPD_OBS_BW_HZ   20.0f           /* 观测器带宽Hz: 抬=更快瞬态+更多噪声(σ∝BW^1.5) */
+#define SPD_OBS_ZETA    0.8f            /* 阻尼比(0.8=工程惯用, 无超调) */
+#define SPD_OBS_R_MAX   64.0f           /* 残差重同步门count */
+#define SPD_OBS_DT_MAX  2.5e-3f         /* dt断拍判据s */
+#define SPD_OBS_WN      (2.0f * PI * SPD_OBS_BW_HZ)   /* ωn rad/s */
 
-/* 速度环执行一步: 目标rpm→Iq命令; 测速=count滑窗差分+LPF, 输出×M1_DIR折算方向 */
+/* 观测器状态(count域): θ折回[0,4096)防float尾数退化(2^24≈4096×4096count) */
+static float    obs_theta = 0.0f;       /* 位置估计count */
+static float    obs_w = 0.0f;           /* 角速度估计count/s(带符号) */
+static uint32_t obs_ts = 0;             /* 上拍SysTick时戳 */
+static uint8_t  obs_primed = 0;         /* 位置基准已建立 */
+
+/* 观测器重播种(开环拖动→闭环热交接用): 位置取当前实测, 速度取种子——
+   闭环首拍即见真转速, 免PI对着0估吃全误差阶跃 */
+static void M1_SpdObs_Seed(float rpm_seed)
+{
+	obs_theta = (float)M1_count;
+	obs_w = rpm_seed * (4096.0f / 60.0f);
+	obs_ts = SysTick->VAL;
+	obs_primed = 1;
+	M1_Spd_rpm = rpm_seed;
+}
+
+/* 速度环执行一步: 目标rpm→Iq命令; 测速=α-β观测器, 输出×M1_DIR折算方向 */
 float M1_SpdLoop(float spd_ref_rpm)
 {
-	static uint8_t  div_cnt = 0;
-	static uint16_t cnt_hist[SPD_WIN_TICKS];
-	static uint32_t ts_hist[SPD_WIN_TICKS];
-	static uint8_t  hist_idx = 0, hist_fill = 0;
-	static uint32_t ts_tick_last = 0;
+	static uint8_t div_cnt = 0;
 
 	if (++div_cnt < SPD_DIV) return M1_Spd_IqCmd + s_kick;
 	div_cnt = 0;
 
-	/* ---- 测速: 机械角度滑窗差分(回绕折算到±半圈); PI按节拍更新 ---- */
-	uint32_t ts_now = SysTick->VAL;
-	if (hist_fill >= SPD_WIN_TICKS)
+	/* ---- 测速: α-β跟踪观测器(设计/护栏见上方宏注释); PI按节拍更新 ---- */
+	if (!obs_primed)
 	{
-		uint8_t old = (hist_idx + 1) % SPD_WIN_TICKS;   /* 最老样本 */
-		float dt_win  = (float)((ts_hist[old] - ts_now) & 0xFFFFFF) / 9.0f * 1e-6f;
-		float dt_tick = (float)((ts_tick_last - ts_now) & 0xFFFFFF) / 9.0f * 1e-6f;
-		if (dt_win > 1e-4f && dt_win < 0.1f && dt_tick > 1e-5f && dt_tick < 0.05f)
+		obs_theta = (float)M1_count;   /* 首拍只建位置基准, ω从0按ωn收敛(~30ms) */
+		obs_w = 0.0f;
+		obs_ts = SysTick->VAL;
+		obs_primed = 1;
+		return M1_Spd_IqCmd + s_kick;
+	}
+	{
+		uint32_t ts_now = SysTick->VAL;
+		float dt = (float)((obs_ts - ts_now) & 0xFFFFFF) / 9.0f * 1e-6f;
+		obs_ts = ts_now;
+		if (dt > 1e-5f && dt < SPD_OBS_DT_MAX)
 		{
-			int d = (int)M1_count - (int)cnt_hist[old];
-			if (d > 2048)       d -= 4096;    /* 0/4095回绕折算 */
-			else if (d < -2048) d += 4096;
-			float rpm = (float)d * (60.0f / 4096.0f) / dt_win;   /* count差 → rpm */
+			float th_pred = obs_theta + obs_w * dt;         /* 预测 */
+			float r = (float)M1_count - th_pred;
+			if (r > 2048.0f)       r -= 4096.0f;            /* 0/4095回绕折算 */
+			else if (r < -2048.0f) r += 4096.0f;
 
-			/* 瞬态限幅: 削孤立测速尖峰防积分器被暗杀(按窗口时长放宽) */
-			float rpm_step_max = 30000.0f * dt_win;
-			rpm = constrain(rpm, M1_Spd_rpm - rpm_step_max, M1_Spd_rpm + rpm_step_max);
-
-			/* 一阶LPF: α按更新节拍取(时间基准=节拍而非窗长, 否则Tf被隐性缩短) */
-			M1_Spd_rpm += (rpm - M1_Spd_rpm) * (dt_tick / (M1_SPD_TF + dt_tick));
+			if (r > SPD_OBS_R_MAX || r < -SPD_OBS_R_MAX)
+				obs_theta = (float)M1_count;   /* 失连: 只重同步位置, 速度保留 */
+			else
+			{
+				float wdt   = SPD_OBS_WN * dt;
+				float beta  = wdt * wdt;
+				float alpha = 2.0f * SPD_OBS_ZETA * wdt - beta;
+				obs_theta = th_pred + alpha * r;
+				obs_w    += (beta / dt) * r;
+				if (obs_theta < 0.0f)          obs_theta += 4096.0f;   /* 折回一圈内防尾数退化 */
+				else if (obs_theta >= 4096.0f) obs_theta -= 4096.0f;
+			}
+			M1_Spd_rpm = obs_w * (60.0f / 4096.0f);
 
 			/* 摩擦前馈("适"): 优先查稳态自学习表(该速度档学习值×0.85),
 			   空档回退常数FF(原行为); 同帧判稳学习——稳态IqCmd经M1_DIR
@@ -517,18 +564,13 @@ float M1_SpdLoop(float spd_ref_rpm)
 
 			/* Iq命令斜坡5A/s(只防大冲击, 不干扰环路动态; 11-16试过2A/s=大Kp下
 			   环路翻摆穿越0.19A破摩区要0.1~0.3s, 命令挪动期电机干停=一停一停, 已回5) */
-			float iq_step = 5.0f * dt_tick;
+			float iq_step = 5.0f * dt;
 			M1_Spd_IqCmd += constrain(iq_raw - M1_Spd_IqCmd, -iq_step, iq_step);
 
 			/* 起动助攻节拍推进("避"): 更新s_kick, 下方return叠加(绕过斜坡) */
 			M1_StickKick(spd_ref_rpm);
 		}
 	}
-	if (hist_fill < SPD_WIN_TICKS) hist_fill++;
-	cnt_hist[hist_idx] = M1_count;
-	ts_hist[hist_idx] = ts_now;
-	hist_idx = (hist_idx + 1) % SPD_WIN_TICKS;
-	ts_tick_last = ts_now;
 	return M1_Spd_IqCmd + s_kick;
 }
 
@@ -754,10 +796,10 @@ void cal_IdIq(float current_a, float current_b, float angle_el, float *p_id, flo
    四修gt曾试8V强拖, 台架实测母线22V而voltage_power_supply填15.4(失配×1.43),
    8V命令实际≈11.4V→电流≈2A超采样量程→转子失步ests全乱(-85/-6/-126),
    五修回退5V; 带不动的真根因=物理母线偏低(用户发现并已修), 非校准电压不足 */
-void Check_Sensor_Uq(float uq_align)
+float Check_Sensor_Uq(float uq_align)
 {
 	static const float a_pts[3] = { 0.0f, 2.0f * PI / 3.0f, 4.0f * PI / 3.0f };
-	float est[3];
+	float est[3], d01, d12, d20, spread;
 	int i, len;
 	static char zline[64];   /* static: 发送跨函数返回, 栈buffer会被后续调用覆写成乱码 */
 #define CS_HOLD()  do { uint16_t t; for (t = 0; t < 1200; t += 5) { (void)M1_electricAngle(); delay_ms(5); } } while (0)
@@ -765,11 +807,29 @@ void Check_Sensor_Uq(float uq_align)
 	M1_zero_elc_Angle = 0;    /* 标定期零偏清零: e读数=mech×PP×DIR原始值 */
 	for (i = 0; i < 3; i++)
 	{
+		/* 12-14诊断: 每点打印原始count(纯编码器, 不经PP/DIR电角映射)+300ms复采样。
+		   判读: cnt步进应±195(=4096/3/7, 120°电角@PP7)±死区; est前后差大=读数在
+		   振荡/游走(编码器受扰), cnt乱=转子黏滑卡滞。缘起: DIR翻正后ests仍
+		   -150/144/-99, 反推r=(60/6/129)与历史(117/1/236)pt1吻合pt0/2偏-57/-107°,
+		   且该几何对刚性转子+定值矢量物理不可能, 3采样点分不清转子卡滞还是读数受扰 */
+		char pline[96];        /* 局部即可: Serial_SendFrameBuf同步发完(同main.c MODE5用法) */
+		uint16_t c1, c2;
+		float e2;
 		SetPhaseVoltage(0, uq_align, a_pts[i]);
 		CS_HOLD();
+		(void)M1_electricAngle();
+		c1 = M1_count;
 		est[i] = M1_electricAngle() * (180.0f / PI) - (a_pts[i] * (180.0f / PI) + 90.0f);
 		while (est[i] > 180.0f)  est[i] -= 360.0f;
 		while (est[i] <= -180.0f) est[i] += 360.0f;
+		delay_ms(300);
+		e2 = M1_electricAngle() * (180.0f / PI) - (a_pts[i] * (180.0f / PI) + 90.0f);
+		while (e2 > 180.0f)  e2 -= 360.0f;
+		while (e2 <= -180.0f) e2 += 360.0f;
+		c2 = M1_count;
+		len = sprintf(pline, "# zero pt%d: cnt=%u->%u est=%.0f->%.0f\n",
+		              i, c1, c2, (double)est[i], (double)e2);
+		Serial_SendFrameBuf((uint8_t *)pline, (uint16_t)len);
 	}
 
 	M1_zero_elc_Angle = normalizeAngle((est[0] + est[1] + est[2]) / 3.0f * (PI / 180.0f));
@@ -777,10 +837,21 @@ void Check_Sensor_Uq(float uq_align)
 	SetPhaseVoltage(0, 0, 0);
 	delay_ms(200);
 
-	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f deg @%.0fV\n",
+	/* 三点互差(环形, 每对取min(|d|,360-|d|)的最大值): 跟步正常三值几乎相等(<10°);
+	   互差≈120°=转子没跟上命令(拖不动/失步)指纹(11-28: -85/-6/-126; 12-12: 31/150/-92
+	   →zero废值→Kp第5档正反馈飞转, "照跑靠Kp全STALL拦截"假设被证伪)。返回给调用方设门 */
+	d01 = fabsf(est[0] - est[1]); if (d01 > 180.0f) d01 = 360.0f - d01;
+	d12 = fabsf(est[1] - est[2]); if (d12 > 180.0f) d12 = 360.0f - d12;
+	d20 = fabsf(est[2] - est[0]); if (d20 > 180.0f) d20 = 360.0f - d20;
+	spread = (d01 > d12) ? d01 : d12;
+	if (d20 > spread) spread = d20;
+
+	len = sprintf(zline, "# zero v3: ests=%.0f/%.0f/%.0f zero=%.1f deg @%.0fV (spread %.0fdeg)\n",
 	              (double)est[0], (double)est[1], (double)est[2],
-	              (double)(M1_zero_elc_Angle * 180.0f / PI), (double)uq_align);
+	              (double)(M1_zero_elc_Angle * 180.0f / PI), (double)uq_align,
+	              (double)spread);
 	Serial_SendFrameBuf((uint8_t *)zline, (uint16_t)len);
+	return spread;
 }
 
 /* 默认5V对齐(开机校准路径, 行为同11-16~11-27); gt重装整定走Check_Sensor_Uq(8V)强拖 */

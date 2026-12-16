@@ -25,13 +25,15 @@
 
 extern float M1_Uq_Cmd;/* 串口接收的M1目标Iq电流(A, 默认0=上电静止; 沿用旧变量名) */
 extern float M1_Spd_Cmd;/* 串口接收的M1目标转速(rpm, 默认0=上电静止; 正=机械count增方向) */
+extern volatile uint8_t M1_OL_Cmd;   /* V命令值21=开环转请求(12-14, 与485速度值21同语义) */
 extern volatile uint16_t Serial_Timeout_Cnt;//丢控计数器, 串口ISR清零, main循环递增
+extern volatile uint16_t Serial_RX_Lines;   //非空行计数: gt运行期间差值>0=用户中止(12-14)
 
 /* ---- 环扫声呐干湿端链路(32字节定长二进制帧, USART3+RS485, 解析见Serial.c) ---- */
 extern volatile uint8_t  Sonar_Link_Alive;   /* 1=近期收过有效帧(与调试口分线, 不再静音CSV) */
-extern volatile uint8_t  Sonar_Mode;         /* 0停转 1固定位置 2固定速度 */
+extern volatile uint8_t  Sonar_Mode;         /* 0停转 1固定位置 2固定速度 3开环转(速度值21, 12-14) */
 extern volatile uint16_t Sonar_TargetCnt;    /* 位置目标count 0~4095(模式1) */
-extern volatile int16_t  Sonar_SpdCmd;       /* 目标rpm带符号(模式2) */
+extern volatile int16_t  Sonar_SpdCmd;       /* 目标rpm带符号(模式2); 模式3=±21只取符号定开环方向 */
 extern volatile uint16_t Sonar_Link_Tick;    /* 链路看门狗tick: main递增,收帧归零 */
 
 void Serial_Init(u32 bound);
