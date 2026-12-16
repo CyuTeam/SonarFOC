@@ -61,6 +61,8 @@ extern float M1_Spd_IqCmd;                      /* 速度环输出Iq命令(A, �
 extern float M1_FF_Learned;                     /* 摩擦自学习表当前档学习值A(0=空表回退常数FF) */
 extern float M1_Kick_Amp;                       /* 起动助攻kick当前叠加量A(速度环内更新) */
 extern uint8_t M1_Fric_En;                      /* 摩擦包总开关(串口F命令): 1=学习+查表+kick(默认), 0=回退原版对照 */
+extern float M1_FF_Ang;                         /* 角度纹波前馈当前bin应用值A(遥测) */
+extern uint8_t M1_FF_Ang_En;                    /* 纹波前馈总开关(串口W命令): 1=学习+应用(默认), 0=冻结+旁路纯PI+FF对照 */
 extern volatile uint8_t M1_Fric_ID_Req;         /* fi请求: USART1 ISR置1(开环摩擦自辨识), 主循环M1_Fric_ID_Service消费 */
 extern float M1_RS;                             /* M1相电阻Ω(定义在main.c参数区) */
 extern float M1_LS;                             /* M1相电感H(同上) */

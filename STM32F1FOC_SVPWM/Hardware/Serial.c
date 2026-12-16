@@ -24,6 +24,7 @@ void Serial_SendFloatNumber(float FloatNumber,uint8_t Int_Length, uint8_t Float_
 void Serial_SendNumber(uint32_t Number, uint8_t Length);   /* 定义在本文件后部, ISR里要用 */
 
 extern uint8_t M1_Fric_En;   /* 摩擦包总开关, 定义在DFOC.c; 文本命令'F1/F0'切换(回退对照测试, 2026-11-14) */
+extern uint8_t M1_FF_Ang_En;   /* 角度纹波前馈总开关, 定义在DFOC.c; 文本命令'W1/W0'切换(对照测试, 2026-12-16) */
 extern volatile uint8_t M1_Fric_ID_Req;   /* fi开环摩擦自辨识请求, 定义在DFOC.c(2026-11-24), M1_Fric_ID_Service消费 */
 extern volatile uint8_t M1_Gain_Req;      /* 增益入库请求(gainstore.c, 2026-11-27): 'gs'=1/'gc'=2/'gv'=3, GainStore_Service消费 */
 extern volatile uint8_t M1_Gain_Tune_Req; /* 自动整定请求(gainstore.c): 'gt'置1, GainTune_Service消费(~3-8min) */
@@ -471,7 +472,7 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 					Serial_SendFrameISR("Input format error\n");
 				}
 			}
-			else if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f') && (tail == '\n' || tail == '\r'))
+			else if((cmd == 'B' || cmd == 'b' || cmd == 'V' || cmd == 'v' || cmd == 'F' || cmd == 'f' || cmd == 'W' || cmd == 'w') && (tail == '\n' || tail == '\r'))
 			{
 				float cmd_val;
 				i = start + 1;
@@ -494,6 +495,15 @@ void USART1_IRQHandler(void)                //串口1中断服务程序
 					M1_Fric_En = (cmd_val >= 0.5f) ? 1 : 0;
 					Serial_SendFrameISR(M1_Fric_En ? "# fric=1 learn+kick ON\n"
 					                               : "# fric=0 ROLLBACK const-FF no-kick\n");
+				}
+				else if (cmd == 'W' || cmd == 'w')
+				{   /* W1/W0: 角度纹波前馈表开关(2026-12-16): W1=按角度128bin表
+				       自学习+应用(opt-in, 12-16台架后默认W0——反应型学习在黏滑
+				       边缘放大抽动, 待gt重整定后按数据再议); W0=学习冻结+应用旁路
+				       (表保留RAM)=纯PI+FF; 同F只发状态行不回显原帧(防TX覆盖) */
+					M1_FF_Ang_En = (cmd_val >= 0.5f) ? 1 : 0;
+					Serial_SendFrameISR(M1_FF_Ang_En ? "# angff=1 ripple-table ON\n"
+					                                 : "# angff=0 ROLLBACK pure-PI+FF\n");
 				}
 				else
 				{

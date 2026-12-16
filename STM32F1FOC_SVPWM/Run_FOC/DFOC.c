@@ -208,6 +208,120 @@ static void M1_StickKick(float spd_ref_rpm)  /* 仅速度环PI节拍(~1ms)调用
 	M1_Kick_Amp = s_kick;
 }
 
+/* ============ 角度纹波前馈表("匀", 2026-12-16二版) ============
+   目标: 10rpm圈内±5.5rpm@≈2.4Hz纹波(慢点沿count轴等距~290count=14周期/圈=
+   2×PP齿槽/滑环纹波力矩, 12-16台架CSV两整圈同角逐点复现=锁角度确定性扰动);
+   PI在2.4Hz开环增益不够压平(慢点IqCmd顶0.116A/高点0.055A, 相位对幅度差一倍),
+   抬Kp撞摆锤天花板(11-24实录)——周期扰动按内模原理须把扰动模型(按角度索引的
+   表)放进环里。128bin×32count正反转双列RAM表, 每圈重访一次=迭代学习; 不进
+   Flash掉电重学(齿槽/滑环装配误差逐台不同且磨损温漂随时变, 每台自己长自己,
+   空表全0=纯PI+FF原形, 量产零产线步骤); 14周期/圈下每周期约9bin, 楼梯台阶
+   被机械惯量低通抹平无需插值; 表按目标符号分列(纹波力矩随方向翻号, 稳态时
+   实际转向与目标同号, 应用/学习同选, 换向暂态被门挡在门外)。
+   !!一版教训(12-16台架实录"抽的更大了": 0→38rpm猎振+Uq负顶刹车+同count连
+   行失速+跳冲52rpm尖峰): 一版学习律 tbl[bin]+=μ·err·dt 直接学速度误差,
+   两处致命——
+   ①积分器相位: 速度=力矩的积分, bin B注入的修正电流改变B之后所有bin的err
+     (积分有下游记忆), 学习律把下游被推移的err算在下游bin自己头上→每圈错上
+     加错越学越猛, 直到|err|>8学习门关死, 表冻在毒值继续注入=持续猎振;
+     收敛要求被学量与控制量同相(±90°内), 速度对力矩恒−90°+下游记忆, 正实
+     增益μ怎么取都发散——结构错非参数错。低频分量(每圈1~2次慢摆)经1/s放大
+     增益∝1/f学得最凶, 猎振主体正是慢摆非14次纹波;
+   ②缝上DC台阶: 每圈wrap全表减均值, 慢的圈err系统性为正→学到一圈正均值(可
+     0.1A级)→wrap瞬间应用电流整体跳−均值=在0/4095缝上撤掉几乎全部摩擦电流
+     →失速→PI+表再加速→一圈一失速的周期性失速-跳冲。
+   二版学习律(物理: 转矩∝加速度=d(err)/dt, 差分恰好对消积分器):
+     每个bin访问取入口/出口两个err采样, Δtbl = MUA·(err出口−err入口)/驻留s
+     ——①与力矩同相(下游记忆在差分中相消: 上游注入对入口/出口同推, 差只留
+     本bin净力矩), 收敛律成立; ②天然免疫DC与低频(DC的Δerr=0学不进表),
+     免demean免缝上台阶; ③MUA按"每圈吃掉~1/3误差"定标(台架数据: IqCmd纹波
+     ±0.06A ↔ 加速度±83rpm/s → MUA·Kt/J≈0.4), 几何收敛~5圈87%;
+     观测器滞后@2.4Hz≈15°+半bin≈20°共~35°仍在收敛域内(等效学习率×cos35°)。
+   保险: 单次访问钳±0.02A(一版单次可充0.12A)+单bin钳±0.12A(稳态表幅~0.06A
+   2×余量)+圈缝自愈——整圈无一次有效学习(门全关/失速/反转)=坏表嫌疑, 表减
+   半, 毒表5圈内自动归零回纯PI; 学好后每圈微调跟踪磨损温漂(停转不产生wrap,
+   好表不会被停机误杀)。
+   学习门: 转向与目标同号且|实测|>2rpm(起步斜坡/kick推离/猎振反转期不学)
+   +bin两端|err|<8(挡换档/大暂态; fric的|err|<2紧门被纹波击穿的教训在加速
+   度律下两端采样已够松)+驻留<0.3s(失速爬行bin不算, 4rpm驻留117ms)+kick静默。
+   应用门: 使能+转向对+|实测|>2; 注入与ff同链过±1.5A钳与5A/s斜坡(修正±0.06A
+   量级, 最大斜率0.9A/s<<5A/s, 斜坡对小信号透明)。换速度档表照用(纹波力矩是
+   角度函数, 几乎不随转速变); 位置模式级联同受益; W1/W0串口开关做对照(默认1,
+   W0=学习冻结+应用旁路, 表保留RAM)。台架判读: 收敛过慢(>10圈)→MUA×2;
+   逐圈交替放大→MUA减半; 纹波平后fric的1s判稳门能攒满→10rpm档速度摩擦学习
+   解锁(附赠)。
+   12-16台架二版实录: 无跑飞(无负压刹车/无38rpm风暴, 差分律表值受钳)但未好转——
+   新增微失速(0.2~1.4rpm@原平滑角度3725/3785/49)即黏滑被放大: ①应用门|spd|>2
+   硬切表电流=失速沿上反复砍去/恢复±0.1A级电流=自带bang-bang泵; ②静摩擦是位
+   置约束非力矩, 失速段加速度与电流解耦(该bin学不进), 挣脱后的滑动bin学到
+   −电流="失速后刹车"图样→下次进黏区更深。定案: 学习律结构错第二次(v1积分器
+   相位/v2约束解耦), 反应型表停进, 默认改关(W1退居opt-in); 先按12-15备忘重跑
+   gt(Flash增益仍是旧测速路径下整定的, "2.4Hz环路增益不足"的根治项), gt后按
+   残余纹波数据再定表存废/改型(模仿型候选: 回放每bin平均补偿电流, 只在健康
+   速带内学, 不做反应门——届时对着数据设计, 不再盲上)。 */
+#define FF_ANG_N       128                /* bin数: 4096/128=32count/bin */
+#define FF_ANG_MAX     0.12f              /* 单bin钳位A: 稳态表幅~0.06A, 2×余量; 怪台份只少补不乱补 */
+#define FF_ANG_MUA     2.5e-4f            /* 学习率A/(rpm/s): ×Kt/J≈0.4=每圈吃~1/3误差(定标见块首) */
+#define FF_ANG_DV      0.02f              /* 单次访问更新钳A: 单圈单bin最多长这么多 */
+#define FF_ANG_ERR_MAX 8.0f               /* 学习门: bin两端|err|均<此才学(挡换档/大暂态) */
+#define FF_ANG_DW_MAX  0.3f               /* bin驻留上限s: 超出=失速/爬行bin不学(4rpm驻留117ms) */
+static float ff_ang_pos[FF_ANG_N], ff_ang_neg[FF_ANG_N];  /* 各bin修正电流A(count系, 正反转分列) */
+float    M1_FF_Ang = 0;                   /* 遥测: 当前bin应用值A */
+uint8_t  M1_FF_Ang_En = 0;                /* 总开关(串口W命令): 0=冻结+旁路(默认, 12-16台架二版后定——反应型表在黏滑边缘放大抽动, 表退居opt-in); 1=学习+应用 */
+
+/* 角度纹波前馈一步(二版): bin访问差分学习 + 圈缝自愈 + 查表返回应用值(A, count系)。
+   仅速度环节拍调用; err=与PI同一误差(目标−实测rpm), dt=同环实测拍时;
+   bin=M1_count>>5(32count/bin) */
+static float M1_AngFF_Step(float spd_ref_rpm, float err, float dt)
+{
+	static uint16_t cnt_prev = 0, last_bin = 0;
+	static uint8_t  primed = 0, rev_learn = 0;   /* rev_learn=本圈发生过有效学习 */
+	static float    err_entry = 0, err_last = 0, dwell = 0;
+	float *tbl = (spd_ref_rpm >= 0.0f) ? ff_ang_pos : ff_ang_neg;
+	uint16_t bin = (uint16_t)(M1_count >> 5);
+	uint8_t  dir_ok = (spd_ref_rpm > 0.0f) ? (uint8_t)(M1_Spd_rpm > 2.0f)
+	             : (spd_ref_rpm < 0.0f) ? (uint8_t)(M1_Spd_rpm < -2.0f) : 0;
+
+	if (!primed)   /* 首拍只建基准: 免假wrap/假访问 */
+	{
+		cnt_prev = M1_count; last_bin = bin; primed = 1;
+		err_entry = err_last = err; dwell = 0.0f;
+	}
+	else if (bin != last_bin)   /* bin切换: 结算上一访问的学习更新 */
+	{
+		if (M1_FF_Ang_En && dir_ok && M1_Kick_Amp == 0.0f
+		    && fabsf(err_entry) < FF_ANG_ERR_MAX && fabsf(err_last) < FF_ANG_ERR_MAX
+		    && dwell > 1e-3f && dwell < FF_ANG_DW_MAX)
+		{
+			float acc = (err_last - err_entry) / dwell;   /* rpm/s=力矩同相量(差分对消积分器, 见块首) */
+			float dv  = constrain(FF_ANG_MUA * acc, -FF_ANG_DV, FF_ANG_DV);
+			tbl[last_bin] = constrain(tbl[last_bin] + dv, -FF_ANG_MAX, FF_ANG_MAX);
+			rev_learn = 1;
+		}
+		/* 圈缝(±2048内小步不算): 整圈没学成一次→坏表嫌疑, 减半自愈 */
+		{
+			int d = (int)M1_count - (int)cnt_prev;
+			if (d > 2048 || d < -2048)
+			{
+				if (!rev_learn)
+				{
+					uint8_t i;
+					for (i = 0; i < FF_ANG_N; i++) tbl[i] *= 0.5f;
+				}
+				rev_learn = 0;
+			}
+		}
+		err_entry = err; dwell = 0.0f; last_bin = bin;
+	}
+	dwell += dt;
+	cnt_prev = M1_count;
+	err_last = err;
+
+	if (!M1_FF_Ang_En || !dir_ok) { M1_FF_Ang = 0; return 0.0f; }   /* W0对照/转向不符: 旁路 */
+	M1_FF_Ang = tbl[bin];
+	return M1_FF_Ang;
+}
+
 /* ============ 开环摩擦自辨识("fi"命令, 2026-11-24) ============
    背景: 判稳学习门(|err|<2rpm持续~1s)在黏滑态永不满足——匀速是学习的产出而非
    前提, 参数不对时升速也匀不了(11-24实测定论)→表恒空→常数FF欠补, 自举死锁。
@@ -558,8 +672,12 @@ float M1_SpdLoop(float spd_ref_rpm)
 				}
 				else { steady_cnt = 0; last_idx = 0xFF; }
 			}
+			/* 角度纹波前馈("匀"二版): bin差分学习(Δerr/驻留=加速度=力矩同相, 一版
+			   直学err的−90°积分器相位教训见定义处)+圈缝自愈+查表; 注入与ff同链,
+			   共用±1.5A钳与下方5A/s斜坡 */
+			float ff_ang = M1_AngFF_Step(spd_ref_rpm, spd_ref_rpm - M1_Spd_rpm, dt);
 			float iq_raw = (float)M1_DIR
-			             * constrain(PI_Update(&M1_SPD_PI, spd_ref_rpm - M1_Spd_rpm) + ff,
+			             * constrain(PI_Update(&M1_SPD_PI, spd_ref_rpm - M1_Spd_rpm) + ff + ff_ang,
 			                         -IQ_LIMIT_BENCH, IQ_LIMIT_BENCH);
 
 			/* Iq命令斜坡5A/s(只防大冲击, 不干扰环路动态; 11-16试过2A/s=大Kp下
