@@ -745,6 +745,16 @@
               <FileType>1</FileType>
               <FilePath>.\Hardware\Serial.c</FilePath>
             </File>
+            <File>
+              <FileName>pwm_in.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Hardware\pwm_in.c</FilePath>
+            </File>
+            <File>
+              <FileName>pwm_in.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\Hardware\pwm_in.h</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>

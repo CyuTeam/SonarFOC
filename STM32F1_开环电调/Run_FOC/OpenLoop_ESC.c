@@ -25,11 +25,21 @@
  *          电频率爬升率, D0回编译默认; 12-08失步排查: DF 5vs20是仅存代码差异)
  *          / 'A超前角°\n'(0~40改换相超前角, A0关, 满速生效随频率线性;
  *          12-08: B10@0.7仍失步判相位滞后, 超前换相补偿电流滞后角)
+ *
+ *          油门来源仲裁(2026-12-18上船接入, 用户定案"满油门=曲线顶8V"+双向映射):
+ *          PA0船体主控PWM油门(50Hz/1000~2000us, 1500us=停, pwm_in.c捕获)优先,
+ *          线性映射1000us=满倒车thr=-1 / 2000us=满前进thr=+1, 与Thruster_Task
+ *          倒车/DP差速全兼容; 断链(曾收到帧后500ms无新帧)失控保护归零滑停,
+ *          链路恢复自动回PWM; 上电后从未收到帧(台架不接线)→串口'V'全权。
+ *          满油门稳态=200Hz@8V(压频曲线顶), 等效台架"V5B8"稳态工作点而
+ *          起步仍走3V低压安全爬升(12-18用户定案: B8式全程恒压起步0.5Hz@8V
+ *          ≈2.7倍起动转矩必失步, 否决; 曲线顶只改OL_U_MAX 9→8)
  */
 
 #include "stm32f10x.h"
 #include "DFOC.h"
 #include "Serial.h"
+#include "pwm_in.h"
 #include "OpenLoop_ESC.h"
 #include <math.h>
 
@@ -50,12 +60,16 @@
 #define OL_U_ALIGN       5.0f    /* 转子对齐电压V(扇区0恒定驱动) */
 #define OL_T_ALIGN_MS    3000    /* 对齐保持ms(转子+螺旋桨惯量越大越长) */
 #define OL_U_MIN         3.0f    /* 电压曲线起始V(低速端, 已验证) */
-#define OL_U_MAX         9.0f    /* 压频曲线满频电压V。12-08晚判: U_MAX=12版曲线
-                                   0.6档8.4V提速即失步, 而同日9V版0.6档6.6V可稳
-                                   到顶——同频120Hz电压更高反而更早失步 → 过励磁
-                                   失稳(hunting嫌疑)非转矩不足, 天花板模型对该失步
-                                   失效, 回退9; 0.7电压不足部分用mid-run 'B'+'A'
-                                   超前角测, 定案后回填; 低速端U_MIN=3V温和起动
+#define OL_U_MAX         8.0f    /* 压频曲线满频电压V。2026-12-18上船PWM油门接入
+                                   定案9→8: 满油门稳态=200Hz@8V, 等效台架"V5B8"
+                                   工作点(V5钳1=满油门, B8=8V)——但B8式全程恒压
+                                   起0.5Hz@8V≈2.7倍起动转矩必失步(12-08教训同源)
+                                   而否决, 取曲线顶方案: 起步仍U_MIN=3V温和爬升,
+                                   频率到顶电压才到8V。沿革: 12-08晚判U_MAX=12版
+                                   曲线0.6档8.4V提速即失步, 而同日9V版0.6档6.6V
+                                   可稳到顶——同频120Hz电压更高反而更早失步 →
+                                   过励磁失稳(hunting嫌疑)非转矩不足, 天花板模型
+                                   对该失步失效, 回退9; 低速端U_MIN=3V温和起动
                                    不变, B起步前必B0(12V@0.5Hz≈4倍起动转矩必失步) */
 #define OL_U_LIMIT       12.0f    /* 输出电压硬顶V: 只钳压频曲线('B'诊断覆盖走
                                    专用顶OL_U_B_MAX); 无限流环, 失步电流∝U需盯
@@ -68,6 +82,11 @@
                                    堵转电流≈U/(2R)≈1.1A@12V, B7以上全程盯母流 */
 #define OL_THR_START     0.10f   /* 起动油门门限(低于此视为停) */
 #define OL_STOP_HZ       0.2f    /* RUN态降频到此值以下且油门为零→回IDLE */
+#define OL_PWM_TOUT_MS   500     /* PWM断链失控保护ms: 曾收到有效帧后此时长内无新帧
+                                   →油门归零滑停(50Hz下连丢25帧才算断, 船体待机/
+                                   急停/丢控发的是1500us停止帧并非断帧, 不误触发;
+                                   与Thruster_Task丢控停车500ms同宽); PA0下拉,
+                                   线断/对端死机=无沿=必断链可检出 */
 #define OL_THR_LIMIT     1.00f   /* 调试油门限幅(串口命令封顶);
                                    参数定稿后建议改回0.5~1.0按船况 */
 #define OL_DUTY_MAX      0.95f   /* 源相占空比上限: 保留5%下管时间给FD6288
@@ -194,8 +213,33 @@ void OpenLoop_Tick(void)
 	float u_out = 0.0f;
 	uint16_t duty = 0;                /* 源相占空比CCR */
 
-	/* ---- 1. 油门: 串口'V'命令直通(发一次保持到下一条, V0停) ---- */
-	thr = constrain(M1_Spd_Cmd, -OL_THR_LIMIT, OL_THR_LIMIT);
+	/* ---- 1. 油门源仲裁(2026-12-18上船接入): PWM(链路活时优先)/串口/断链归零 ---- */
+	{
+		static uint8_t  pwmin_seen = 0;   /* 上电后曾收到有效PWM帧(台架不接线恒0) */
+		static uint32_t pwmin_last = 0;   /* 最近有效帧时刻(15kHz拍计数) */
+		static uint32_t tick_cnt   = 0;   /* 15kHz拍计数(uint32回绕8天, 减法天然安全) */
+
+		tick_cnt++;
+		if (PWMIN_NewFrame)               /* pwm_in.c EXTI置位, 50Hz=每20ms一帧 */
+		{
+			PWMIN_NewFrame = 0;
+			pwmin_seen = 1;
+			pwmin_last = tick_cnt;
+		}
+
+		if (!pwmin_seen)
+			thr = constrain(M1_Spd_Cmd, -OL_THR_LIMIT, OL_THR_LIMIT);
+			               /* 台架: PWM线未接从未见帧, 串口'V'全权(发一次保持,
+			                  V0停; 上船后船体上电即发帧, 串口V不再干预) */
+		else if ((uint32_t)(tick_cnt - pwmin_last) <= (uint32_t)OL_PWM_TOUT_MS * 15u)
+			thr = constrain(((float)PWMIN_PulseUs - 1500.0f) / 500.0f,
+			                -OL_THR_LIMIT, OL_THR_LIMIT);
+			               /* 上船: 1000us=满倒车thr=-1 ~ 1500us=停 ~ 2000us=满前
+			                  进+1 线性双向(与Thruster_Task电调约定一致, 倒车/
+			                  DP差速全兼容); |thr|<OL_THR_START(±50us)视为停 */
+		else
+			thr = 0.0f;           /* 断链失控保护: 归零降频滑停, 链路恢复自动回PWM */
+	}
 	OL_Throttle = thr;
 
 	/* ---- 2. 满油门电频率上限: 'F'命令运行时改(F0/未发=编译默认) ---- */
